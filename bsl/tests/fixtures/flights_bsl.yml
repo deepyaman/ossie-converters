@@ -1,0 +1,146 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A Boring Semantic Layer model of US domestic flights, shaped like the flights example
+# that ships with Boring Semantic Layer: five models, a nested join (flights ->
+# aircraft -> aircraft_models), a join alias that differs from the model name
+# (origin_airport), and a time dimension with a smallest grain. No `profile`, so it
+# loads against tables passed in by the caller.
+
+carriers:
+  table: carriers_tbl
+  description: Airline carrier information
+  dimensions:
+    code: _.code
+    name:
+      expr: _.name
+      description: Full airline name
+    nickname: _.nickname
+  measures:
+    carrier_count:
+      expr: _.count()
+      description: Number of carriers
+
+aircraft_models:
+  table: aircraft_models_tbl
+  description: Aircraft model specifications
+  dimensions:
+    aircraft_model_code: _.aircraft_model_code
+    manufacturer: _.manufacturer
+    model: _.model
+    seats: _.seats
+  measures:
+    model_count:
+      expr: _.count()
+      description: Number of aircraft models
+    avg_seats:
+      expr: _.seats.mean()
+      description: Average number of seats
+
+aircraft:
+  table: aircraft_tbl
+  description: Individual aircraft registry
+  dimensions:
+    tail_num: _.tail_num
+    aircraft_serial: _.aircraft_serial
+    aircraft_model_code: _.aircraft_model_code
+  measures:
+    aircraft_count:
+      expr: _.count()
+      description: Number of aircraft
+  joins:
+    models:
+      model: aircraft_models
+      type: one
+      left_on: aircraft_model_code
+      right_on: aircraft_model_code
+
+airports:
+  table: airports_tbl
+  description: Airport locations and information
+  dimensions:
+    code: _.code
+    city: _.city
+    state: _.state
+    full_name: _.full_name
+    fac_type: _.fac_type
+    elevation: _.elevation
+    latitude: _.latitude
+    longitude: _.longitude
+  measures:
+    airport_count:
+      expr: _.count()
+      description: Number of airports
+    avg_elevation:
+      expr: _.elevation.mean()
+      description: Average airport elevation
+
+flights:
+  table: flights_tbl
+  description: Flight data with origin, destination, and metrics
+  dimensions:
+    origin:
+      expr: _.origin
+      description: Origin airport code
+    destination:
+      expr: _.destination
+      description: Destination airport code
+    carrier: _.carrier
+    tail_num: _.tail_num
+    dep_time:
+      expr: _.dep_time
+      description: Departure timestamp
+    arr_time:
+      expr: _.arr_time
+      description: Arrival timestamp
+      is_time_dimension: true
+      smallest_time_grain: TIME_GRAIN_DAY
+    distance:
+      expr: _.distance
+      description: Flight distance in miles
+  measures:
+    flight_count:
+      expr: _.count()
+      description: Total number of flights
+    total_distance:
+      expr: _.distance.sum()
+      description: Total distance flown
+    avg_distance:
+      expr: _.distance.mean()
+      description: Average flight distance
+    max_distance:
+      expr: _.distance.max()
+      description: Maximum flight distance
+    avg_delay:
+      expr: _.dep_delay.mean()
+      description: Average departure delay
+  joins:
+    carriers:
+      model: carriers
+      type: one
+      left_on: carrier
+      right_on: code
+    aircraft:
+      model: aircraft
+      type: one
+      left_on: tail_num
+      right_on: tail_num
+    origin_airport:
+      model: airports
+      type: one
+      left_on: origin
+      right_on: code
