@@ -101,19 +101,22 @@ def _convert(doc, model_name):
         raise ConversionError("the file defines no models")
 
     metric_names = _metric_names(configs)
-    datasets, metrics, relationships = [], [], []
+    converted, metrics, relationships = [], [], []
     rel_names = set()
     for name, cfg in configs.items():
-        dataset, stash = _convert_dataset(name, cfg)
-        datasets.append(dataset)
+        dataset, stash, entities = _convert_dataset(name, cfg)
+        converted.append((dataset, stash, entities))
         metrics.extend(_convert_measures(name, cfg, metric_names, stash))
         relationships.extend(
             _convert_joins(name, cfg, configs, datasets_stash=stash, taken=rel_names))
+    join_keys = {}
+    for rel in relationships:
+        join_keys.setdefault(rel["to"], set()).add(tuple(rel["to_columns"]))
+    datasets = []
+    for dataset, stash, entities in converted:
+        _finish_dataset(dataset, entities, join_keys.get(dataset["name"], set()))
         write_stash(dataset, stash)
-    # `custom_extensions` sits last on a dataset, after `fields`.
-    for dataset in datasets:
-        if "custom_extensions" in dataset:
-            dataset["custom_extensions"] = dataset.pop("custom_extensions")
+        datasets.append(dataset)
 
     model = {"version": OSSIE_VERSION, "name": model_name, "datasets": datasets}
     if relationships:
@@ -156,15 +159,19 @@ def _convert_dataset(name, cfg):
             fields.append(field)
             if is_entity:
                 entities.append(field)
-    _derive_primary_key(dataset, entities)
-    _reorder(dataset, ("name", "source", "primary_key", "description"))
-    for field in fields:
+    if fields:
+        dataset["fields"] = fields
+    return dataset, stash, entities
+
+
+def _finish_dataset(dataset, entities, join_keys):
+    """Derive the primary key, then write each field's stash."""
+    _derive_primary_key(dataset, entities, join_keys)
+    _reorder(dataset, ("name", "source", "primary_key", "description", "fields"))
+    for field in dataset.get("fields") or []:
         write_stash(field, field.pop("_stash"))
         if "custom_extensions" in field:
             field["custom_extensions"] = field.pop("custom_extensions")
-    if fields:
-        dataset["fields"] = fields
-    return dataset, stash
 
 
 def _split(source):
@@ -174,15 +181,23 @@ def _split(source):
         return None
 
 
-def _derive_primary_key(dataset, entities):
+def _derive_primary_key(dataset, entities, join_keys):
     """A single entity dimension over a bare column is the dataset's primary key; its
-    `is_entity` stash entry is then redundant (export regenerates it from the key)."""
+    `is_entity` stash entry is then redundant (export regenerates it from the key).
+
+    Not when another field reads the same column (export could not tell which one
+    the key marks), nor when a join reaches this dataset on another column (the key
+    would not cover that relationship's `to_columns`); the flag stays stashed.
+    """
     if len(entities) != 1:
         return
     field = entities[0]
-    sql = pick_expression(field["expression"])[0]
-    column = _bare_column(sql)
+    column = _bare_column(pick_expression(field["expression"])[0])
     if column is None:
+        return
+    readers = [f for f in dataset.get("fields") or []
+               if _bare_column(pick_expression(f["expression"])[0]) == column]
+    if len(readers) != 1 or any(key != (column,) for key in join_keys):
         return
     dataset["primary_key"] = [column]
     stash = field.pop("_stash")
