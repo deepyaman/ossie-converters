@@ -363,6 +363,13 @@ class _Builder:
             raise Untranslatable(f"comparison {op.__name__} has no SQL translation")
         left = self.value(node.left)
         right = self.value(node.comparators[0])
+        if isinstance(right, exp.Null) or isinstance(left, exp.Null):
+            # Ibis compiles `== None` to IS NULL; SQL `= NULL` is never true.
+            if op not in (ast.Eq, ast.NotEq):
+                raise Untranslatable("ordering comparison with None")
+            subject = left if isinstance(right, exp.Null) else right
+            test = exp.Is(this=_wrap(subject, _S_CMP + 1), expression=exp.Null())
+            return exp.Not(this=test) if op is ast.NotEq else test
         return _COMPARE[op](this=_wrap(left, _S_CMP + 1), expression=_wrap(right, _S_CMP + 1))
 
     # -- method calls --------------------------------------------------------
@@ -479,11 +486,7 @@ class _Builder:
             return exp.Anonymous(this=_SPEC_SPELLING[name],
                                  expressions=[recv, self.value(arg)])
         if name == "round":
-            digits = kwargs.pop("digits", None)
-            if digits is not None:
-                if args:
-                    raise Untranslatable(".round() with digits given twice")
-                args = [digits]
+            # Ibis takes `digits` positionally only.
             self.positional(name, args, kwargs, 0, 1)
             return exp.Round(this=recv, decimals=self.value(args[0]) if args else None)
         if name == "coalesce":
