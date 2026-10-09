@@ -1,0 +1,313 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Expected Ossie import of flights_bsl.yml (model name "flights").
+
+version: 0.2.0.dev0
+name: flights
+datasets:
+- name: carriers
+  source: carriers_tbl
+  description: Airline carrier information
+  fields:
+  - name: code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: code
+  - name: name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: name
+    description: Full airline name
+  - name: nickname
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: nickname
+- name: aircraft_models
+  source: aircraft_models_tbl
+  description: Aircraft model specifications
+  fields:
+  - name: aircraft_model_code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: aircraft_model_code
+  - name: manufacturer
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: manufacturer
+  - name: model
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: model
+  - name: seats
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: seats
+- name: aircraft
+  source: aircraft_tbl
+  description: Individual aircraft registry
+  fields:
+  - name: tail_num
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: tail_num
+  - name: aircraft_serial
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: aircraft_serial
+  - name: aircraft_model_code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: aircraft_model_code
+- name: airports
+  source: airports_tbl
+  description: Airport locations and information
+  fields:
+  - name: code
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: code
+  - name: city
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: city
+  - name: state
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: state
+  - name: full_name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: full_name
+  - name: fac_type
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: fac_type
+  - name: elevation
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: elevation
+  - name: latitude
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: latitude
+  - name: longitude
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: longitude
+- name: flights
+  source: flights_tbl
+  description: Flight data with origin, destination, and metrics
+  fields:
+  - name: origin
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: origin
+    description: Origin airport code
+  - name: destination
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: destination
+    description: Destination airport code
+  - name: carrier
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: carrier
+  - name: tail_num
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: tail_num
+  - name: dep_time
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: dep_time
+    description: Departure timestamp
+  - name: arr_time
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: arr_time
+    dimension:
+      is_time: true
+    description: Arrival timestamp
+    custom_extensions:
+    - vendor_name: BORING_SEMANTIC_LAYER
+      data: '{"_v": 1, "smallest_time_grain": "TIME_GRAIN_DAY"}'
+  - name: distance
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: distance
+    description: Flight distance in miles
+relationships:
+- name: models
+  from: aircraft
+  to: aircraft_models
+  from_columns:
+  - aircraft_model_code
+  to_columns:
+  - aircraft_model_code
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "alias": "models"}'
+- name: flights_to_carriers
+  from: flights
+  to: carriers
+  from_columns:
+  - carrier
+  to_columns:
+  - code
+- name: flights_to_aircraft
+  from: flights
+  to: aircraft
+  from_columns:
+  - tail_num
+  to_columns:
+  - tail_num
+- name: origin_airport
+  from: flights
+  to: airports
+  from_columns:
+  - origin
+  to_columns:
+  - code
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "alias": "origin_airport"}'
+metrics:
+- name: carrier_count
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: COUNT(*)
+  description: Number of carriers
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "carriers"}'
+- name: model_count
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: COUNT(*)
+  description: Number of aircraft models
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "aircraft_models"}'
+- name: avg_seats
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: AVG(aircraft_models.seats)
+  description: Average number of seats
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "aircraft_models"}'
+- name: aircraft_count
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: COUNT(*)
+  description: Number of aircraft
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "aircraft"}'
+- name: airport_count
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: COUNT(*)
+  description: Number of airports
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "airports"}'
+- name: avg_elevation
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: AVG(airports.elevation)
+  description: Average airport elevation
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "airports"}'
+- name: flight_count
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: COUNT(*)
+  description: Total number of flights
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "flights"}'
+- name: total_distance
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SUM(flights.distance)
+  description: Total distance flown
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "flights"}'
+- name: avg_distance
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: AVG(flights.distance)
+  description: Average flight distance
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "flights"}'
+- name: max_distance
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: MAX(flights.distance)
+  description: Maximum flight distance
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "flights"}'
+- name: avg_delay
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: AVG(flights.dep_delay)
+  description: Average departure delay
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "flights"}'

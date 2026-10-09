@@ -1,0 +1,120 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Every Boring Semantic Layer construct that has no Ossie slot, so each stash path is
+# exercised: a top-level and a model-level profile, a database list, a model filter,
+# entity / event-timestamp / time-grain / derived-dimension flags, a subscripted
+# column, non-canonical expression spacing, free-form metadata, a dimension and a
+# calculated measure that cannot be translated (nested access, `_.all`), a `many`
+# join, a join alias that differs from the model name, a `cross` join and an `inner`
+# join (both parked), and a measure name used by two models.
+
+profile:
+  type: duckdb
+  database: ":memory:"
+
+customers:
+  table: customers
+  database: [analytics, crm]
+  profile: warehouse
+  description: One row per customer
+  dimensions:
+    customer_id:
+      expr: _.customer_id
+      is_entity: true
+    "odd name": _["customer name"]
+    signup_month:
+      expr: _.signed_up_at.truncate('M')
+      is_time_dimension: true
+      smallest_time_grain: month
+    segment:
+      expr: _.segment.upper()
+      metadata:
+        format: badge
+    address_city: _.address.city
+  measures:
+    n:
+      expr: _.count()
+      description: Customers
+    lifetime_value: _.ltv.sum()
+  joins:
+    orders:
+      model: orders
+      type: many
+      left_on: customer_id
+      right_on: customer_id
+
+orders:
+  table: orders
+  database: sales
+  filter: _.status != 'void'
+  dimensions:
+    order_id:
+      expr: _.order_id
+      is_entity: true
+    customer_id: _.customer_id
+    ordered_at:
+      expr: _.ordered_at
+      description: When the order was placed
+      is_event_timestamp: true
+      is_time_dimension: true
+      smallest_time_grain: TIME_GRAIN_SECOND
+      derived_dimensions: [year, month, day]
+    status:
+      expr: _.status
+    big_order:
+      expr: (_.amount>100)&(_.status=='paid')
+  measures:
+    n: _.count()
+    revenue:
+      expr: _.amount.sum()
+      description: Gross revenue
+      metadata:
+        format: currency
+        unit: USD
+    paid_revenue: (_.status == 'paid').ifelse(_.amount, 0).sum()
+  calculated_measures:
+    avg_order_value:
+      expr: _.revenue / _.n
+      description: Revenue per order
+    revenue_share: _.revenue / _.all(_.revenue)
+  joins:
+    buyer:
+      model: customers
+      type: one
+      left_on: customer_id
+      right_on: customer_id
+    calendar:
+      model: dates
+      type: cross
+    shipments:
+      model: shipments
+      type: one
+      how: inner
+      left_on: order_id
+      right_on: order_id
+
+dates:
+  table: dim_date
+  dimensions:
+    day: _.day
+
+shipments:
+  table: shipments
+  dimensions:
+    order_id: _.order_id
+    shipped_at: _.shipped_at
