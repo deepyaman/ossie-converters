@@ -1,0 +1,119 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Round trips over the fixtures and a seeded sweep of generated models.
+
+Every Ossie document produced on the way goes through the apache/ossie validator.
+"""
+
+import copy
+import warnings
+
+import pytest
+from _ossie_gate import assert_ossie_is_valid
+from _roundtrip_helpers import (
+    RandomRnd,
+    assert_bsl_roundtrip,
+    assert_ossie_roundtrip,
+    build_bsl,
+    build_ossie,
+    by_name_model,
+    strip_bsl,
+)
+from _util import TPCDS, load_fixture, parse
+
+from ossie_bsl import convert_bsl_to_ossie, convert_ossie_to_bsl
+
+
+def _quiet(fn, *args, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return fn(*args, **kwargs)
+
+
+@pytest.mark.parametrize("stem", ["flights", "features"])
+def test_bsl_to_ossie_to_bsl_is_lossless(stem):
+    assert_bsl_roundtrip(parse(load_fixture(f"{stem}_bsl.yml")))
+
+
+def strip_dropped(model, *, metrics=(), relationships=(), renamed=None):
+    """What an Ossie -> BSL -> Ossie trip documents as lost (README, "Notes and
+    limitations"): model description/ai_context/extensions, dataset ai_context,
+    unique keys and composite primary keys, relationship ai_context, unrepresentable
+    relationships and their names, and the named metrics."""
+    model = copy.deepcopy(model)
+    for key in ("description", "ai_context", "custom_extensions"):
+        model.pop(key, None)
+    for ds in model["datasets"]:
+        for key in ("ai_context", "unique_keys", "custom_extensions"):
+            ds.pop(key, None)
+        if len(ds.get("primary_key") or []) > 1:
+            ds.pop("primary_key")
+    rels = []
+    for rel in model.get("relationships") or []:
+        if rel["name"] in relationships:
+            continue
+        rel.pop("ai_context", None)
+        rel["name"] = (renamed or {}).get(rel["name"], rel["name"])
+        rels.append(rel)
+    if rels:
+        model["relationships"] = rels
+    else:
+        model.pop("relationships", None)
+    model["metrics"] = [m for m in model.get("metrics") or [] if m["name"] not in metrics]
+    return model
+
+
+def _ossie_trip(text, name):
+    bsl = _quiet(convert_ossie_to_bsl, text)
+    back = _quiet(convert_bsl_to_ossie, bsl, model_name=name)
+    assert_ossie_is_valid(back, name)
+    return bsl, parse(back)
+
+
+def test_tpcds_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
+    original = parse(TPCDS.read_text())
+    bsl, back = _ossie_trip(TPCDS.read_text(), original["name"])
+    expected = strip_dropped(
+        original,
+        metrics={"customer_lifetime_value", "store_productivity", "cumulative_sales",
+                 "brand_rank_in_store", "monthly_sales_change"},
+        renamed={"store_sales_to_date": "store_sales_to_date_dim"})
+    assert by_name_model(strip_bsl(back)) == by_name_model(expected)
+    # A second cycle changes nothing.
+    assert parse(_quiet(convert_ossie_to_bsl, convert_bsl_to_ossie(
+        bsl, model_name=original["name"]))) == parse(bsl)
+
+
+def test_hand_authored_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
+    text = load_fixture("hand_authored_ossie.yaml")
+    _, back = _ossie_trip(text, "shop")
+    expected = strip_dropped(
+        parse(text),
+        metrics={"order_count", "revenue_per_order", "revenue_per_customer"},
+        relationships={"orders_regions"})
+    assert by_name_model(strip_bsl(back)) == by_name_model(expected)
+
+
+@pytest.mark.parametrize("seed", range(250))
+def test_property_bsl_to_ossie_to_bsl_seeded(seed):
+    assert_bsl_roundtrip(build_bsl(RandomRnd(seed)))
+
+
+@pytest.mark.parametrize("seed", range(250))
+def test_property_ossie_to_bsl_to_ossie_seeded(seed):
+    assert_ossie_roundtrip(build_ossie(RandomRnd(seed)))
