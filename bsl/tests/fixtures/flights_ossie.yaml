@@ -16,13 +16,12 @@
 # under the License.
 
 # Expected Ossie import of flights_bsl.yml (model name "flights").
-
 version: 0.2.0.dev0
 name: flights
 datasets:
 - name: carriers
   source: carriers_tbl
-  description: Airline carrier information
+  description: One row per airline, keyed by its two-letter code
   fields:
   - name: code
     expression:
@@ -34,7 +33,7 @@ datasets:
       dialects:
       - dialect: ANSI_SQL
         expression: name
-    description: Full airline name
+    description: Registered company name
   - name: nickname
     expression:
       dialects:
@@ -42,7 +41,7 @@ datasets:
         expression: nickname
 - name: aircraft_models
   source: aircraft_models_tbl
-  description: Aircraft model specifications
+  description: Make and model reference data
   fields:
   - name: aircraft_model_code
     expression:
@@ -66,32 +65,37 @@ datasets:
         expression: seats
 - name: aircraft
   source: aircraft_tbl
-  description: Individual aircraft registry
+  description: One row per registered airframe
   fields:
   - name: tail_num
     expression:
       dialects:
       - dialect: ANSI_SQL
         expression: tail_num
-  - name: aircraft_serial
-    expression:
-      dialects:
-      - dialect: ANSI_SQL
-        expression: aircraft_serial
   - name: aircraft_model_code
     expression:
       dialects:
       - dialect: ANSI_SQL
         expression: aircraft_model_code
+  - name: aircraft_serial
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: aircraft_serial
 - name: airports
   source: airports_tbl
-  description: Airport locations and information
+  description: FAA facility register
   fields:
   - name: code
     expression:
       dialects:
       - dialect: ANSI_SQL
         expression: code
+  - name: full_name
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: full_name
   - name: city
     expression:
       dialects:
@@ -102,16 +106,12 @@ datasets:
       dialects:
       - dialect: ANSI_SQL
         expression: state
-  - name: full_name
-    expression:
-      dialects:
-      - dialect: ANSI_SQL
-        expression: full_name
   - name: fac_type
     expression:
       dialects:
       - dialect: ANSI_SQL
         expression: fac_type
+    description: Airport, heliport, seaplane base and so on
   - name: elevation
     expression:
       dialects:
@@ -129,20 +129,8 @@ datasets:
         expression: longitude
 - name: flights
   source: flights_tbl
-  description: Flight data with origin, destination, and metrics
+  description: One row per scheduled flight leg
   fields:
-  - name: origin
-    expression:
-      dialects:
-      - dialect: ANSI_SQL
-        expression: origin
-    description: Origin airport code
-  - name: destination
-    expression:
-      dialects:
-      - dialect: ANSI_SQL
-        expression: destination
-    description: Destination airport code
   - name: carrier
     expression:
       dialects:
@@ -153,12 +141,24 @@ datasets:
       dialects:
       - dialect: ANSI_SQL
         expression: tail_num
+  - name: origin
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: origin
+    description: Airport code the leg departs from
+  - name: destination
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: destination
+    description: Airport code the leg arrives at
   - name: dep_time
     expression:
       dialects:
       - dialect: ANSI_SQL
         expression: dep_time
-    description: Departure timestamp
+    description: Scheduled departure
   - name: arr_time
     expression:
       dialects:
@@ -166,7 +166,7 @@ datasets:
         expression: arr_time
     dimension:
       is_time: true
-    description: Arrival timestamp
+    description: Scheduled arrival
     custom_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data: '{"_v": 1, "smallest_time_grain": "TIME_GRAIN_DAY"}'
@@ -175,7 +175,7 @@ datasets:
       dialects:
       - dialect: ANSI_SQL
         expression: distance
-    description: Flight distance in miles
+    description: Great-circle distance in miles
 relationships:
 - name: models
   from: aircraft
@@ -217,7 +217,7 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: COUNT(*)
-  description: Number of carriers
+  description: How many airlines
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "carriers"}'
@@ -226,16 +226,16 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: COUNT(*)
-  description: Number of aircraft models
+  description: How many distinct models
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "aircraft_models"}'
-- name: avg_seats
+- name: total_seats
   expression:
     dialects:
     - dialect: ANSI_SQL
-      expression: AVG(aircraft_models.seats)
-  description: Average number of seats
+      expression: SUM(aircraft_models.seats)
+  description: Seats summed over models
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "aircraft_models"}'
@@ -244,7 +244,7 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: COUNT(*)
-  description: Number of aircraft
+  description: How many airframes
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "aircraft"}'
@@ -253,16 +253,16 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: COUNT(*)
-  description: Number of airports
+  description: How many facilities
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "airports"}'
-- name: avg_elevation
+- name: highest_elevation
   expression:
     dialects:
     - dialect: ANSI_SQL
-      expression: AVG(airports.elevation)
-  description: Average airport elevation
+      expression: MAX(airports.elevation)
+  description: Elevation of the highest facility, in feet
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "airports"}'
@@ -271,7 +271,7 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: COUNT(*)
-  description: Total number of flights
+  description: How many legs
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "flights"}'
@@ -280,34 +280,25 @@ metrics:
     dialects:
     - dialect: ANSI_SQL
       expression: SUM(flights.distance)
-  description: Total distance flown
+  description: Miles flown
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "flights"}'
-- name: avg_distance
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: AVG(flights.distance)
-  description: Average flight distance
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "flights"}'
-- name: max_distance
+- name: longest_leg
   expression:
     dialects:
     - dialect: ANSI_SQL
       expression: MAX(flights.distance)
-  description: Maximum flight distance
+  description: Longest single leg, in miles
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "flights"}'
-- name: avg_delay
+- name: mean_dep_delay
   expression:
     dialects:
     - dialect: ANSI_SQL
       expression: AVG(flights.dep_delay)
-  description: Average departure delay
+  description: Average departure delay, in minutes
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "flights"}'
