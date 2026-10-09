@@ -51,12 +51,6 @@ customers:
       expr: _.count()
       description: Customers
     lifetime_value: _.ltv.sum()
-  joins:
-    orders:
-      model: orders
-      type: many
-      left_on: customer_id
-      right_on: customer_id
 
 orders:
   table: orders
@@ -98,6 +92,11 @@ orders:
       type: one
       left_on: customer_id
       right_on: customer_id
+    order_lines:
+      model: order_lines
+      type: many
+      left_on: order_id
+      right_on: order_id
     calendar:
       model: dates
       type: cross
@@ -107,6 +106,14 @@ orders:
       how: inner
       left_on: order_id
       right_on: order_id
+
+order_lines:
+  table: order_lines
+  dimensions:
+    order_id: _.order_id
+    sku: _.sku
+  measures:
+    units: _.quantity.sum()
 
 dates:
   table: dim_date

@@ -107,6 +107,19 @@ datasets:
       {"revenue_share": "_.revenue / _.all(_.revenue)"}, "extra_joins": {"calendar":
       {"model": "dates", "type": "cross"}, "shipments": {"model": "shipments", "type":
       "one", "how": "inner", "left_on": "order_id", "right_on": "order_id"}}}'
+- name: order_lines
+  source: order_lines
+  fields:
+  - name: order_id
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: order_id
+  - name: sku
+    expression:
+      dialects:
+      - dialect: ANSI_SQL
+        expression: sku
 - name: dates
   source: dim_date
   fields:
@@ -129,16 +142,6 @@ datasets:
       - dialect: ANSI_SQL
         expression: shipped_at
 relationships:
-- name: customers_to_orders
-  from: orders
-  to: customers
-  from_columns:
-  - customer_id
-  to_columns:
-  - customer_id
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "type": "many", "declared_on": "customers"}'
 - name: buyer
   from: orders
   to: customers
@@ -149,6 +152,16 @@ relationships:
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "alias": "buyer"}'
+- name: orders_to_order_lines
+  from: order_lines
+  to: orders
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "type": "many", "declared_on": "orders"}'
 metrics:
 - name: customers__n
   expression:
@@ -202,6 +215,14 @@ metrics:
   custom_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data: '{"_v": 1, "model": "orders", "calculated": true}'
+- name: units
+  expression:
+    dialects:
+    - dialect: ANSI_SQL
+      expression: SUM(order_lines.quantity)
+  custom_extensions:
+  - vendor_name: BORING_SEMANTIC_LAYER
+    data: '{"_v": 1, "model": "order_lines"}'
 custom_extensions:
 - vendor_name: BORING_SEMANTIC_LAYER
   data: '{"_v": 1, "profile": {"type": "duckdb", "database": ":memory:"}}'

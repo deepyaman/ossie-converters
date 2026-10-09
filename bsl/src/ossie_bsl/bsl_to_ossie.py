@@ -282,6 +282,11 @@ def _restore_metadata(obj, metadata, keys, stash, scope, expr, **context):
         if key not in ossie:
             continue
         value = copy.deepcopy(ossie[key])
+        if key == "dimension" and value is None:
+            # Export's marker for "no dimension object": the time role came from a
+            # temporal datatype.
+            obj.pop("dimension", None)
+            continue
         if key == "expression":
             sql, dialect = pick_expression(value)
             if sql is None or sql_to_ibis.translate(sql, dialect, **context)[0] != expr:
