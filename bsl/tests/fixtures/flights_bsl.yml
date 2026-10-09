@@ -15,29 +15,30 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# A Boring Semantic Layer model of US domestic flights, shaped like the flights example
-# that ships with Boring Semantic Layer: five models, a nested join (flights ->
-# aircraft -> aircraft_models), a join alias that differs from the model name
-# (origin_airport), and a time dimension with a smallest grain. No `profile`, so it
-# loads against tables passed in by the caller.
+
+# A small Boring Semantic Layer model over the public US domestic flights dataset (the
+# one BSL's own examples and Malloy's samples use), written for these tests. It has
+# five models, a two-hop join (flights -> aircraft -> aircraft_models), a join alias
+# that differs from its model name (origin_airport), and a time dimension with a
+# smallest grain. No `profile`, so it loads against tables passed in by the caller.
 
 carriers:
   table: carriers_tbl
-  description: Airline carrier information
+  description: One row per airline, keyed by its two-letter code
   dimensions:
     code: _.code
     name:
       expr: _.name
-      description: Full airline name
+      description: Registered company name
     nickname: _.nickname
   measures:
     carrier_count:
       expr: _.count()
-      description: Number of carriers
+      description: How many airlines
 
 aircraft_models:
   table: aircraft_models_tbl
-  description: Aircraft model specifications
+  description: Make and model reference data
   dimensions:
     aircraft_model_code: _.aircraft_model_code
     manufacturer: _.manufacturer
@@ -46,22 +47,22 @@ aircraft_models:
   measures:
     model_count:
       expr: _.count()
-      description: Number of aircraft models
-    avg_seats:
-      expr: _.seats.mean()
-      description: Average number of seats
+      description: How many distinct models
+    total_seats:
+      expr: _.seats.sum()
+      description: Seats summed over models
 
 aircraft:
   table: aircraft_tbl
-  description: Individual aircraft registry
+  description: One row per registered airframe
   dimensions:
     tail_num: _.tail_num
-    aircraft_serial: _.aircraft_serial
     aircraft_model_code: _.aircraft_model_code
+    aircraft_serial: _.aircraft_serial
   measures:
     aircraft_count:
       expr: _.count()
-      description: Number of aircraft
+      description: How many airframes
   joins:
     models:
       model: aircraft_models
@@ -71,63 +72,62 @@ aircraft:
 
 airports:
   table: airports_tbl
-  description: Airport locations and information
+  description: FAA facility register
   dimensions:
     code: _.code
+    full_name: _.full_name
     city: _.city
     state: _.state
-    full_name: _.full_name
-    fac_type: _.fac_type
+    fac_type:
+      expr: _.fac_type
+      description: Airport, heliport, seaplane base and so on
     elevation: _.elevation
     latitude: _.latitude
     longitude: _.longitude
   measures:
     airport_count:
       expr: _.count()
-      description: Number of airports
-    avg_elevation:
-      expr: _.elevation.mean()
-      description: Average airport elevation
+      description: How many facilities
+    highest_elevation:
+      expr: _.elevation.max()
+      description: Elevation of the highest facility, in feet
 
 flights:
   table: flights_tbl
-  description: Flight data with origin, destination, and metrics
+  description: One row per scheduled flight leg
   dimensions:
-    origin:
-      expr: _.origin
-      description: Origin airport code
-    destination:
-      expr: _.destination
-      description: Destination airport code
     carrier: _.carrier
     tail_num: _.tail_num
+    origin:
+      expr: _.origin
+      description: Airport code the leg departs from
+    destination:
+      expr: _.destination
+      description: Airport code the leg arrives at
     dep_time:
       expr: _.dep_time
-      description: Departure timestamp
+      description: Scheduled departure
     arr_time:
       expr: _.arr_time
-      description: Arrival timestamp
+      description: Scheduled arrival
       is_time_dimension: true
       smallest_time_grain: TIME_GRAIN_DAY
     distance:
       expr: _.distance
-      description: Flight distance in miles
+      description: Great-circle distance in miles
   measures:
     flight_count:
       expr: _.count()
-      description: Total number of flights
+      description: How many legs
     total_distance:
       expr: _.distance.sum()
-      description: Total distance flown
-    avg_distance:
-      expr: _.distance.mean()
-      description: Average flight distance
-    max_distance:
+      description: Miles flown
+    longest_leg:
       expr: _.distance.max()
-      description: Maximum flight distance
-    avg_delay:
+      description: Longest single leg, in miles
+    mean_dep_delay:
       expr: _.dep_delay.mean()
-      description: Average departure delay
+      description: Average departure delay, in minutes
   joins:
     carriers:
       model: carriers
