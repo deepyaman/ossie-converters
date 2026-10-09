@@ -32,6 +32,10 @@ converter/bigquery:
   - changed-files:
       - any-glob-to-any-file: 'bigquery/**'
 
+converter/bsl:
+  - changed-files:
+      - any-glob-to-any-file: 'bsl/**'
+
 converter/cube:
   - changed-files:
       - any-glob-to-any-file: 'cube/**'
