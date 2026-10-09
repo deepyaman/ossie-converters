@@ -154,9 +154,9 @@ def test_a_calculated_measure_over_a_parked_measure_is_parked_too():
 
 def test_a_many_join_is_a_relationship_from_the_joined_model():
     model, _ = _import(load_fixture("features_bsl.yml"))
-    rel = by_name(model["relationships"])["customers_to_orders"]
-    assert (rel["from"], rel["to"]) == ("orders", "customers")
-    assert stash_of(rel) == {"type": "many", "declared_on": "customers"}
+    rel = by_name(model["relationships"])["orders_to_order_lines"]
+    assert (rel["from"], rel["to"]) == ("order_lines", "orders")
+    assert stash_of(rel) == {"type": "many", "declared_on": "orders"}
 
 
 @pytest.mark.parametrize(

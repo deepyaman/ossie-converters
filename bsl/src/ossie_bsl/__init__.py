@@ -23,8 +23,10 @@ Layer YAML models. Pure offline string-in / string-out transforms.
 
 from ._common import ConversionError
 from .bsl_to_ossie import convert_bsl_to_ossie
+from .ossie_to_bsl import convert_ossie_to_bsl
 
 __all__ = [
     "ConversionError",
     "convert_bsl_to_ossie",
+    "convert_ossie_to_bsl",
 ]

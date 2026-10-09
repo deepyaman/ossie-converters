@@ -1,0 +1,123 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A hand-authored Ossie model with no BORING_SEMANTIC_LAYER stash, written the way a
+# person (or another converter) would: a SNOWFLAKE-only field, labels and datatypes,
+# a composite relationship, a single-branch CASE, a temporal datatype with no
+# `dimension` object, a COUNT(*) metric, a metric over metrics, and a metric that
+# aggregates over two datasets.
+
+version: 0.2.0.dev0
+name: shop
+description: A small shop
+datasets:
+  - name: orders
+    source: shop.public.orders
+    primary_key: [order_id]
+    fields:
+      - name: order_id
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: order_id
+        label: Order
+        datatype: Integer
+      - name: customer_id
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: customer_id
+      - name: region
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: region
+      - name: ordered_at
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: ordered_at
+        datatype: DateTime
+      - name: size_band
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END
+      - name: order_week
+        expression:
+          dialects:
+            - dialect: SNOWFLAKE
+              expression: DATE_TRUNC('week', ordered_at)
+        dimension:
+          is_time: true
+  - name: customers
+    source: shop.public.customers
+    primary_key: [customer_id]
+    fields:
+      - name: customer_id
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: customer_id
+      - name: email
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: LOWER(email)
+        description: Normalized e-mail address
+  - name: regions
+    source: regions
+    primary_key: [region, country]
+    fields:
+      - name: region
+        expression:
+          dialects:
+            - dialect: ANSI_SQL
+              expression: region
+relationships:
+  - name: orders_to_customers
+    from: orders
+    to: customers
+    from_columns: [customer_id]
+    to_columns: [customer_id]
+  - name: orders_regions
+    from: orders
+    to: regions
+    from_columns: [region, country]
+    to_columns: [region, country]
+metrics:
+  - name: order_count
+    expression:
+      dialects:
+        - dialect: ANSI_SQL
+          expression: COUNT(*)
+  - name: revenue
+    expression:
+      dialects:
+        - dialect: ANSI_SQL
+          expression: SUM(orders.amount)
+    datatype: Decimal
+  - name: revenue_per_order
+    expression:
+      dialects:
+        - dialect: ANSI_SQL
+          expression: revenue / order_count
+  - name: revenue_per_customer
+    expression:
+      dialects:
+        - dialect: ANSI_SQL
+          expression: SUM(orders.amount) / COUNT(DISTINCT customers.customer_id)
