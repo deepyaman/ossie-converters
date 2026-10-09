@@ -1,0 +1,229 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Tests for the SQL -> Ibis translator used on export.
+
+A missed translation drops a field with a warning; a wrong one is a BSL model that
+loads and returns wrong numbers. So the refusals matter as much as the coverage.
+"""
+
+import ast
+
+import pytest
+
+from ossie_bsl.sql_to_ibis import column_qualifiers, name_ref, translate
+
+
+def _t(sql, dialect="ANSI_SQL", **kwargs):
+    return translate(sql, dialect, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("sql", "ibis"),
+    [
+        # columns
+        ("amount", "_.amount"),
+        ('"col name"', '_["col name"]'),
+        ('"from"', '_["from"]'),
+        ("_private", '_["_private"]'),
+        ("count", '_["count"]'),
+        # aggregates
+        ("SUM(amount)", "_.amount.sum()"),
+        ("AVG(amount)", "_.amount.mean()"),
+        ("MIN(amount)", "_.amount.min()"),
+        ("MAX(amount)", "_.amount.max()"),
+        ("MEDIAN(amount)", "_.amount.median()"),
+        ("COUNT(*)", "_.count()"),
+        ("COUNT(amount)", "_.amount.count()"),
+        ("COUNT(DISTINCT cust)", "_.cust.nunique()"),
+        ("APPROX_COUNT_DISTINCT(cust)", "_.cust.approx_nunique()"),
+        ("STDDEV(amount)", "_.amount.std()"),
+        ("STDDEV_SAMP(amount)", "_.amount.std()"),
+        ("STDDEV_POP(amount)", "_.amount.std(how='pop')"),
+        ("VARIANCE(amount)", "_.amount.var()"),
+        ("VAR_POP(amount)", "_.amount.var(how='pop')"),
+        ("sum(amount)", "_.amount.sum()"),
+        ("SUM(a * b)", "(_.a * _.b).sum()"),
+        ("SUM(x) / COUNT(*)", "_.x.sum() / _.count()"),
+        # date/time
+        ("YEAR(ts)", "_.ts.year()"),
+        ("QUARTER(ts)", "_.ts.quarter()"),
+        ("MONTH(ts)", "_.ts.month()"),
+        ("DAY(ts)", "_.ts.day()"),
+        ("HOUR(ts)", "_.ts.hour()"),
+        ("MINUTE(ts)", "_.ts.minute()"),
+        ("SECOND(ts)", "_.ts.second()"),
+        ("EXTRACT(YEAR FROM ts)", "_.ts.year()"),
+        ("EXTRACT(WEEK FROM ts)", "_.ts.week_of_year()"),
+        ("DATE_TRUNC('month', ts)", "_.ts.truncate('M')"),
+        ("DATE_TRUNC('minute', ts)", "_.ts.truncate('m')"),
+        # strings
+        ("LOWER(s)", "_.s.lower()"),
+        ("UPPER(s)", "_.s.upper()"),
+        ("LENGTH(s)", "_.s.length()"),
+        ("TRIM(s)", "_.s.strip()"),
+        ("SUBSTRING(s, 2, 3)", "_.s.substr(1, 3)"),
+        ("SUBSTRING(s, 1)", "_.s.substr(0)"),
+        ("STARTSWITH(s, 'a')", "_.s.startswith('a')"),
+        ("ENDSWITH(s, 'a')", "_.s.endswith('a')"),
+        ("CONTAINS(s, 'a')", "_.s.contains('a')"),
+        ("first || ' ' || last", "_.first + ' ' + _.last"),
+        ("CONCAT(a, b, c)", "_.a + _.b + _.c"),
+        # numbers, nulls, casts
+        ("ABS(x)", "_.x.abs()"),
+        ("ROUND(x, 2)", "_.x.round(2)"),
+        ("ROUND(x)", "_.x.round()"),
+        ("FLOOR(x)", "_.x.floor()"),
+        ("CEIL(x)", "_.x.ceil()"),
+        ("CEILING(x)", "_.x.ceil()"),
+        ("COALESCE(a, 0)", "_.a.coalesce(0)"),
+        ("COALESCE(a, b, 'x')", "_.a.coalesce(_.b, 'x')"),
+        ("NULLIF(a, 0)", "_.a.nullif(0)"),
+        ("CAST(x AS INT)", "_.x.cast('int64')"),
+        ("CAST(x AS BIGINT)", "_.x.cast('int64')"),
+        ("CAST(x AS DOUBLE)", "_.x.cast('float64')"),
+        ("CAST(x AS DECIMAL)", "_.x.cast('decimal')"),
+        ("CAST(x AS DECIMAL(10, 2))", "_.x.cast('decimal(10, 2)')"),
+        ("CAST(x AS VARCHAR)", "_.x.cast('string')"),
+        ("CAST(x AS BOOLEAN)", "_.x.cast('boolean')"),
+        ("CAST(x AS DATE)", "_.x.cast('date')"),
+        ("CAST(x AS TIMESTAMP)", "_.x.cast('timestamp')"),
+        # conditions
+        ("CASE WHEN a > 1 THEN 'x' ELSE 'y' END", "(_.a > 1).ifelse('x', 'y')"),
+        ("SUM(CASE WHEN a THEN x ELSE 0 END)", "_.a.ifelse(_.x, 0).sum()"),
+        ("a = 1", "_.a == 1"),
+        ("a <> b", "_.a != _.b"),
+        ("a != b", "_.a != _.b"),
+        ("a < 1", "_.a < 1"),
+        ("a <= 1", "_.a <= 1"),
+        ("a > 1", "_.a > 1"),
+        ("a >= 1", "_.a >= 1"),
+        ("a IS NULL", "_.a.isnull()"),
+        ("a IS NOT NULL", "_.a.notnull()"),
+        ("a IN (1, 2)", "_.a.isin([1, 2])"),
+        ("a IN (-1, 2.5)", "_.a.isin([-1, 2.5])"),
+        ("a NOT IN ('x', 'y')", "_.a.notin(['x', 'y'])"),
+        ("a BETWEEN 1 AND 2", "_.a.between(1, 2)"),
+        ("a LIKE 'x%'", "_.a.like('x%')"),
+        ("a NOT LIKE 'x%'", "~_.a.like('x%')"),
+        ("NOT flag", "~_.flag"),
+        ("flag = TRUE", "_.flag == True"),
+        ("a = NULL", "_.a == None"),
+        # precedence: Python binds & | ~ tighter than ==
+        ("a = 1 AND b = 2", "(_.a == 1) & (_.b == 2)"),
+        ("a = 1 AND b = 2 AND c = 3", "(_.a == 1) & (_.b == 2) & (_.c == 3)"),
+        ("a = 1 OR b = 2 AND c = 3", "(_.a == 1) | (_.b == 2) & (_.c == 3)"),
+        ("(a = 1 OR b = 2) AND c = 3", "((_.a == 1) | (_.b == 2)) & (_.c == 3)"),
+        ("NOT (a = 1)", "~(_.a == 1)"),
+        ("a = (b = c)", "_.a == (_.b == _.c)"),
+        ("a + b * c", "_.a + _.b * _.c"),
+        ("(a + b) * c", "(_.a + _.b) * _.c"),
+        ("a - (b - c)", "_.a - (_.b - _.c)"),
+        ("a - b - c", "_.a - _.b - _.c"),
+        ("a / (b * c)", "_.a / (_.b * _.c)"),
+        ("x % 2 = 0", "_.x % 2 == 0"),
+        ("-a + b", "-_.a + _.b"),
+        ("-(a + b)", "-(_.a + _.b)"),
+        ("ABS(x) + 1", "_.x.abs() + 1"),
+    ],
+)
+def test_a_tabled_shape_is_translated(sql, ibis):
+    assert _t(sql) == (ibis, None)
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        ("SUM(x) OVER ()", "window functions"),
+        ("ROW_NUMBER() OVER (ORDER BY x)", "window functions"),
+        ("SUM(x) FILTER (WHERE y > 1)", "FILTER"),
+        ("PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY x)", "WITHIN GROUP"),
+        ("SUM(DISTINCT x)", "DISTINCT"),
+        ("SUM(SUM(x))", "nested"),
+        ("SUM(COUNT(*))", "nested"),
+        ("FOO(x)", "FOO"),
+        ("DATE_PART('year', ts)", "DATE_PART"),
+        ("EXTRACT(DAYOFWEEK FROM ts)", "DAYOFWEEK"),
+        ("DATE_TRUNC('millennium', ts)", "unit"),
+        ("customers.name", "another dataset"),
+        ("db.t.c", "qualified"),
+        ("CASE WHEN a THEN 1 END", "one branch"),
+        ("CASE WHEN a THEN 1 WHEN b THEN 2 ELSE 3 END", "one branch"),
+        ("CASE a WHEN 1 THEN 2 ELSE 3 END", "simple CASE"),
+        ("a IN (SELECT 1)", "list of values"),
+        ("a IN (b, c)", "literals"),
+        ("CAST(x AS VARCHAR(10))", "length"),
+        ("TRY_CAST(x AS INT)", "TRY_CAST"),
+        ("SUBSTRING(s, x, 2)", "positive integer"),
+        ("TRIM(LEADING 'a' FROM s)", "LEADING"),
+        ("ABS(-1)", "no column"),
+        ("'constant'", "no column"),
+        ("a ILIKE 'x'", "ILIKE"),
+        ("SUM(x) AS total", "ALIAS"),
+        ("SUM(", "cannot parse"),
+    ],
+)
+def test_anything_else_is_refused_with_a_reason(sql, reason):
+    text, why = _t(sql)
+    assert text is None
+    assert reason.lower() in why.lower()
+
+
+def test_the_owning_dataset_qualifier_is_stripped():
+    assert _t("SUM(orders.amount)", strip_table="orders") == ("_.amount.sum()", None)
+    text, why = _t("SUM(customers.amount)", strip_table="orders")
+    assert text is None and "customers.amount" in why
+
+
+def test_names_are_renamed_and_a_calculated_scope_uses_its_own_collisions():
+    assert _t("revenue / n", names={"n": "orders__n"}, calculated=True) == (
+        "_.revenue / _.orders__n", None)
+    # `all` is a method of the calculated-measure scope, `count` is not.
+    assert _t("all / count", calculated=True) == ('_["all"] / _.count', None)
+
+
+@pytest.mark.parametrize(
+    ("sql", "dialect", "ibis"),
+    [
+        ("DATE_TRUNC('month', ts)", "SNOWFLAKE", "_.ts.truncate('M')"),
+        ("DATE_TRUNC('MONTH', ts)", "DATABRICKS", "_.ts.truncate('M')"),
+        ("DATE_TRUNC(ts, MONTH)", "BIGQUERY", "_.ts.truncate('M')"),
+        ("SUM(amount)", "OSSIE_SQL_2026", "_.amount.sum()"),
+    ],
+)
+def test_warehouse_dialects_are_read_with_their_own_parser(sql, dialect, ibis):
+    assert _t(sql, dialect) == (ibis, None)
+
+
+@pytest.mark.parametrize("dialect", ["MDX", "TABLEAU", "MAQL", "DAX", "SIGMA", "THOUGHTSPOT"])
+def test_non_sql_dialects_are_refused(dialect):
+    text, why = _t("SUM(x)", dialect)
+    assert text is None and dialect in why
+
+
+@pytest.mark.parametrize("name", ["a", "class", "from", "col name", "_x", "count",
+                                  "näme", "x1", "1x", 'quo"te'])
+def test_every_name_ref_is_valid_python_naming_that_column(name):
+    tree = ast.parse(name_ref(name), mode="eval").body
+    if isinstance(tree, ast.Attribute):
+        assert tree.attr == name
+    else:
+        assert isinstance(tree, ast.Subscript) and tree.slice.value == name
+
+
+def test_column_qualifiers():
+    assert column_qualifiers("SUM(o.a) / COUNT(c.b) + x", "ANSI_SQL") == {"o", "c"}
