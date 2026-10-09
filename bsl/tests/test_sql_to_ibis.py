@@ -122,7 +122,6 @@ def _t(sql, dialect="ANSI_SQL", **kwargs):
         ("a NOT LIKE 'x%'", "~_.a.like('x%')"),
         ("NOT flag", "~_.flag"),
         ("flag = TRUE", "_.flag == True"),
-        ("a = NULL", "_.a == None"),
         # precedence: Python binds & | ~ tighter than ==
         ("a = 1 AND b = 2", "(_.a == 1) & (_.b == 2)"),
         ("a = 1 AND b = 2 AND c = 3", "(_.a == 1) & (_.b == 2) & (_.c == 3)"),
@@ -173,6 +172,8 @@ def test_a_tabled_shape_is_translated(sql, ibis):
         ("ABS(-1)", "no column"),
         ("'constant'", "no column"),
         ("a ILIKE 'x'", "ILIKE"),
+        ("a = NULL", "comparison with NULL"),
+        ("a <> NULL", "comparison with NULL"),
         ("SUM(x) AS total", "ALIAS"),
         ("SUM(", "cannot parse"),
     ],

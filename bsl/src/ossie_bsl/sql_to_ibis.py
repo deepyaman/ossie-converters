@@ -364,6 +364,10 @@ class _Translator:
                 return self.binary(node.left, node.right, op)
         for cls, op in _COMPARISONS.items():
             if isinstance(node, cls):
+                if isinstance(node.left, exp.Null) or isinstance(node.right, exp.Null):
+                    # SQL `x = NULL` is never true; Ibis `x == None` means IS NULL.
+                    raise Untranslatable(
+                        "comparison with NULL (use IS [NOT] NULL)")
                 # Comparisons chain in Python, so a comparison operand is always
                 # parenthesised.
                 lhs, _ = self.operand(node.left, _P_CMP + 1)
