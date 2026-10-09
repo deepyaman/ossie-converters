@@ -1,0 +1,308 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+"""Shared helpers for the Apache Ossie <-> Boring Semantic Layer converters.
+
+Both directions are pure offline YAML transforms. The cross-cutting concerns live
+here: version constants, the dialect preference order, the `custom_extensions` stash
+protocol, YAML 1.2 load/dump, and splitting a dataset `source` into the `database` +
+`table` pair a Boring Semantic Layer model uses.
+"""
+
+import datetime
+import json
+import re
+import warnings
+
+import yaml
+
+# Apache Ossie semantic model spec version this converter targets (see core-spec).
+#
+# NOTE: this is an exact-match check (see convert_ossie_to_bsl). The converter has no
+# `apache-ossie` package dependency, so nothing updates this automatically -- it MUST
+# be bumped in lockstep with the `version` in `core-spec/` whenever the spec moves.
+OSSIE_VERSION = "0.2.0.dev0"
+
+# Vendor id used for the `custom_extensions` stash.
+VENDOR = "BORING_SEMANTIC_LAYER"
+
+# Key under a dimension's or measure's free-form `metadata` that carries the Ossie-only
+# attributes (datatype, label, ai_context, ...) through a BSL file -- the same role
+# `meta.ossie` plays in the Cube converter.
+METADATA_KEY = "ossie"
+
+# The Ossie model name import synthesizes when neither `--name` nor a file name is
+# given. A BSL file has no model name of its own.
+DEFAULT_MODEL_NAME = "bsl_model"
+
+# Boring Semantic Layer expressions are Ibis deferred text, not SQL, so there is no
+# BSL entry in the Ossie dialect enum (a closed list). Import emits ANSI_SQL.
+DIALECT_ANSI = "ANSI_SQL"
+# Ossie's own portable SQL expression language; ANSI-compatible, so the next choice.
+DIALECT_OSSIE_SQL = "OSSIE_SQL_2026"
+
+# Ossie dialects export can parse, mapped to the sqlglot reader for each (None is
+# sqlglot's default dialect). MDX, TABLEAU, MAQL, DAX, SIGMA and THOUGHTSPOT are
+# calculation or query languages rather than SQL, so they are never translated.
+READABLE_DIALECTS = {
+    DIALECT_ANSI: None,
+    DIALECT_OSSIE_SQL: None,
+    "SNOWFLAKE": "snowflake",
+    "DATABRICKS": "databricks",
+    "BIGQUERY": "bigquery",
+}
+
+# Bump when the shape of a stashed `data` blob changes.
+STASH_VERSION = 1
+
+# The keys a Boring Semantic Layer model accepts (its loader rejects anything else).
+BSL_MODEL_KEYS = frozenset({
+    "table", "description", "database", "dimensions", "measures",
+    "calculated_measures", "joins", "filter", "profile",
+})
+
+_IDENTIFIER_RE = re.compile(r"\A[A-Za-z_][A-Za-z0-9_]*\Z")
+
+
+class ConversionError(Exception):
+    """Raised when an input cannot be converted."""
+
+
+def warn(scope, msg):
+    """Report information lost in conversion. The CLI shows these on stderr."""
+    warnings.warn(f"[{scope}] {msg}", stacklevel=2)
+
+
+def require(obj, key, what):
+    """Return `obj[key]`, or raise a clean ConversionError if it's missing/empty -- so
+    malformed input surfaces as an error message rather than a raw KeyError traceback.
+
+    Presence is tested by key (not truthiness), so a legitimately falsy value such as
+    `0` or `False` is returned; a missing key, a null, or an empty/whitespace string is
+    rejected.
+    """
+    if not isinstance(obj, dict) or key not in obj or obj[key] is None:
+        raise ConversionError(f"{what} is missing required '{key}'")
+    value = obj[key]
+    if isinstance(value, str) and not value.strip():
+        raise ConversionError(f"{what} has an empty '{key}'")
+    return value
+
+
+def require_str(obj, key, what):
+    """Like require(), but also enforce the value is a string."""
+    value = require(obj, key, what)
+    if not isinstance(value, str):
+        raise ConversionError(
+            f"{what}: '{key}' must be a string, got {type(value).__name__}")
+    return value
+
+
+# YAML 1.1 (PyYAML's default, and what Boring Semantic Layer reads with) treats bare
+# on/off/yes/no/y/n as booleans, so a dimension named `on` would silently become the
+# key True. The Loader below uses 1.2 semantics; the Dumper force-quotes those tokens
+# on output so what it emits reads the same through a YAML 1.1 reader too.
+class _Yaml12Loader(yaml.SafeLoader):
+    """SafeLoader with YAML 1.2 boolean semantics."""
+
+
+class _Yaml12Dumper(yaml.SafeDumper):
+    """SafeDumper with YAML 1.2 boolean semantics."""
+
+
+_YAML12_BOOL = re.compile(r"^(?:true|True|TRUE|false|False|FALSE)$")
+for _cls in (_Yaml12Loader, _Yaml12Dumper):
+    # Drop the YAML 1.1 bool resolver (yes/no/on/off/y/n) and re-add a 1.2 one.
+    _cls.yaml_implicit_resolvers = {
+        ch: [(tag, rx) for (tag, rx) in resolvers if tag != "tag:yaml.org,2002:bool"]
+        for ch, resolvers in _cls.yaml_implicit_resolvers.items()
+    }
+    _cls.add_implicit_resolver("tag:yaml.org,2002:bool", _YAML12_BOOL, list("tTfF"))
+
+
+_YAML11_BOOL_STRS = frozenset(
+    variant
+    for word in ("y", "n", "yes", "no", "on", "off", "true", "false")
+    for variant in (word, word.capitalize(), word.upper())
+)
+
+
+def _represent_str(dumper, data):
+    style = "'" if data in _YAML11_BOOL_STRS else None
+    return dumper.represent_scalar("tag:yaml.org,2002:str", data, style=style)
+
+
+_Yaml12Dumper.add_representer(str, _represent_str)
+
+
+def load_yaml(text):
+    """Parse YAML with 1.2 boolean semantics. A syntax error is surfaced as a
+    ConversionError so callers (and the CLI) get a clean message, not a traceback."""
+    try:
+        return yaml.load(text, Loader=_Yaml12Loader)
+    except yaml.YAMLError as e:
+        raise ConversionError(f"Invalid YAML: {e}") from e
+
+
+def dump_yaml(obj):
+    """Serialize to YAML, block style, keys in insertion order. YAML-1.1 boolean
+    tokens are quoted (see `_represent_str`) so Boring Semantic Layer, which reads with
+    `yaml.safe_load`, sees the same strings."""
+    return yaml.dump(obj, Dumper=_Yaml12Dumper, sort_keys=False,
+                     default_flow_style=False, allow_unicode=True)
+
+
+def is_simple_identifier(name):
+    """True if `name` is a plain identifier (letters, digits, underscore)."""
+    return isinstance(name, str) and bool(_IDENTIFIER_RE.match(name))
+
+
+def read_stash(obj):
+    """Return the BORING_SEMANTIC_LAYER stash dict on an Ossie object, or {} if absent.
+
+    The `_v` version marker is stripped from the returned dict.
+    """
+    for ext in (obj or {}).get("custom_extensions") or []:
+        if isinstance(ext, dict) and ext.get("vendor_name") == VENDOR:
+            try:
+                data = json.loads(ext.get("data") or "{}")
+            except json.JSONDecodeError as e:
+                raise ConversionError(
+                    f"{VENDOR} custom_extensions data is not valid JSON: {e}") from e
+            if not isinstance(data, dict):
+                raise ConversionError(
+                    f"{VENDOR} custom_extensions data must be a JSON object")
+            data.pop("_v", None)
+            return data
+    return {}
+
+
+def json_safe(value):
+    """Coerce YAML scalars JSON cannot hold into strings, recursively.
+
+    The stash is a JSON blob, and PyYAML resolves an unquoted `2022-01-01` to a
+    `datetime.date`, which `json.dumps` refuses. Dates become ISO strings.
+    """
+    if isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return [json_safe(v) for v in value]
+    if isinstance(value, tuple):
+        return [json_safe(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    return value
+
+
+def write_stash(obj, data):
+    """Attach a BORING_SEMANTIC_LAYER `custom_extensions` entry holding `data`.
+
+    No-op when `data` is empty, so hand-authored Ossie stays clean. Replaces an
+    existing BORING_SEMANTIC_LAYER entry if one is already present.
+    """
+    if not data:
+        return
+    payload = {"_v": STASH_VERSION}
+    payload.update(json_safe(data))
+    blob = json.dumps(payload)
+    exts = obj.setdefault("custom_extensions", [])
+    for ext in exts:
+        if ext.get("vendor_name") == VENDOR:
+            ext["data"] = blob
+            return
+    exts.append({"vendor_name": VENDOR, "data": blob})
+
+
+def foreign_vendor_extensions(obj):
+    """Return the non-BORING_SEMANTIC_LAYER custom_extensions on an Ossie object."""
+    return [
+        ext
+        for ext in (obj or {}).get("custom_extensions") or []
+        if not (isinstance(ext, dict) and ext.get("vendor_name") == VENDOR)
+    ]
+
+
+def pick_expression(ossie_expression):
+    """Choose the SQL to translate for an Ossie expression. Returns (sql, dialect).
+
+    Preference order: ANSI_SQL, then OSSIE_SQL_2026, then the first dialect on offer
+    that sqlglot can read (SNOWFLAKE, DATABRICKS, BIGQUERY). `(None, None)` means
+    nothing translatable was found.
+    """
+    dialects = [(d.get("dialect"), d.get("expression"))
+                for d in (ossie_expression or {}).get("dialects") or []
+                if isinstance(d, dict) and d.get("expression") is not None]
+    by_dialect = dict(dialects)
+    for candidate in (DIALECT_ANSI, DIALECT_OSSIE_SQL):
+        if candidate in by_dialect:
+            return _checked_expression(by_dialect[candidate]), candidate
+    for dialect, expr in dialects:
+        if dialect in READABLE_DIALECTS:
+            return _checked_expression(expr), dialect
+    return None, None
+
+
+def _checked_expression(expr):
+    if not isinstance(expr, str):
+        raise ConversionError(
+            f"expression must be a string, got {type(expr).__name__}")
+    return expr
+
+
+def is_query_source(source):
+    """True if a dataset `source` is a SELECT/WITH query rather than a table name."""
+    return bool(re.match(r"(?i)\s*\(?\s*(select|with)\b", str(source or "")))
+
+
+def split_source(source):
+    """Split an Ossie dataset `source` into a BSL (`database`, `table`) pair.
+
+    `a.b.c` -> (["a", "b"], "c"); `a.b` -> ("a", "b"); `t` -> (None, "t"). A query
+    source has no BSL equivalent (a model reads one table), so it is an error.
+    """
+    if is_query_source(source):
+        raise ConversionError(
+            f"source {source!r} is a query; a Boring Semantic Layer model reads a table")
+    parts = [p.strip() for p in str(source).strip().split(".")]
+    if not all(parts):
+        raise ConversionError(f"source {source!r} is not a dotted table name")
+    if len(parts) == 1:
+        return None, parts[0]
+    if len(parts) == 2:
+        return parts[0], parts[1]
+    return parts[:-1], parts[-1]
+
+
+def join_source(database, table):
+    """Inverse of split_source: the dotted Ossie `source` for a BSL model.
+
+    Returns None when `database` has a shape split_source cannot reproduce (a
+    non-string entry, an empty part, or a part containing a dot), so the caller
+    stashes it verbatim.
+    """
+    if database is None:
+        return str(table)
+    parts = [database] if isinstance(database, str) else database
+    if not isinstance(parts, list) or not parts:
+        return None
+    if not all(isinstance(p, str) and p and "." not in p and p.strip() == p
+               for p in parts):
+        return None
+    if isinstance(database, list) and len(parts) == 1:
+        # `[a]` and `a` both name a one-part database; only the string survives.
+        return None
+    return ".".join([*parts, str(table)])
