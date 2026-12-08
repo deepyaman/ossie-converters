@@ -223,3 +223,17 @@ def test_every_name_ref_is_valid_python_naming_that_column(name):
         assert tree.attr == name
     else:
         assert isinstance(tree, ast.Subscript) and tree.slice.value == name
+
+
+def test_bigquery_week_is_not_the_iso_week():
+    """BigQuery's WEEK counts from the first Sunday, 0 to 53; Ibis `week_of_year` is the
+    ISO week, which BigQuery spells ISOWEEK. For 2021-01-03 they are 1 and 53."""
+    text, why = translate("EXTRACT(WEEK FROM d)", "BIGQUERY")
+    assert text is None and "WEEK" in why and "Sunday" in why
+    assert translate("EXTRACT(ISOWEEK FROM d)", "BIGQUERY") == ("_.d.week_of_year()", None)
+    text, why = translate("EXTRACT(WEEK(MONDAY) FROM d)", "BIGQUERY")
+    assert text is None
+    # Elsewhere WEEK is the ISO week, and ISOWEEK is not a part.
+    for dialect in ("OSSIE_SQL_2026", "ANSI_SQL", "SNOWFLAKE", "DATABRICKS"):
+        assert translate("EXTRACT(WEEK FROM d)", dialect) == ("_.d.week_of_year()", None)
+        assert translate("EXTRACT(ISOWEEK FROM d)", dialect)[0] is None

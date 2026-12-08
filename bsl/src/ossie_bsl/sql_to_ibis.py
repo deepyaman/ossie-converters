@@ -232,11 +232,30 @@ def parse_sql(sql, dialect):
     if dialect not in READABLE_DIALECTS:
         raise Untranslatable(f"dialect {dialect} is not SQL this converter reads")
     try:
-        return sqlglot.parse_one(sql, read=READABLE_DIALECTS[dialect])
+        tree = sqlglot.parse_one(sql, read=READABLE_DIALECTS[dialect])
+        if dialect == "BIGQUERY":
+            _mark_bigquery_weeks(tree)
+        return tree
     except (ParseError, TokenError) as e:
         raise Untranslatable(f"cannot parse: {str(e).splitlines()[0]}") from e
     except RecursionError as e:
         raise Untranslatable("expression is too deeply nested") from e
+
+
+# BigQuery's `WEEK` part is the week from the first Sunday of the year (0 to 53), and
+# its ISO week is `ISOWEEK`; in every other dialect read here `WEEK` is the ISO week,
+# which is what Ibis `week_of_year()` computes. The parts are renamed at parse time so
+# the tree means the same whatever it is later inlined into.
+_SUNDAY_WEEK = "WEEK_FROM_SUNDAY"
+
+
+def _mark_bigquery_weeks(tree):
+    for node in tree.find_all(exp.Extract):
+        part = node.this.name.upper() if isinstance(node.this, exp.Var) else ""
+        if part == "WEEK":
+            node.set("this", exp.var(_SUNDAY_WEEK))
+        elif part == "ISOWEEK":
+            node.set("this", exp.var("WEEK"))
 
 
 def translate(sql, dialect, *, strip_table=None, calculated=False):
@@ -519,6 +538,10 @@ class _Translator:
 
     def visit_Extract(self, node):
         part = node.this.name.upper()
+        if part == _SUNDAY_WEEK:
+            raise Untranslatable(
+                "BigQuery EXTRACT(WEEK ...) counts weeks from Sunday, which Ibis has no "
+                "method for (EXTRACT(ISOWEEK ...) is week_of_year)")
         if part not in EXTRACT_PARTS:
             raise Untranslatable(f"EXTRACT({part} ...) has no Ibis translation")
         return self.method(node.expression, EXTRACT_PARTS[part])

@@ -177,7 +177,7 @@ directions:
 | `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING` | `.lower()`, `.upper()`, `.length()`, `.strip()`, `.substr()` |
 | `STARTSWITH`, `ENDSWITH`, `CONTAINS` | `.startswith()`, `.endswith()`, `.contains()` |
 | `YEAR`, `QUARTER`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND` (or `EXTRACT`) | `.year()` ... `.second()` |
-| `EXTRACT(WEEK FROM x)` | `.week_of_year()` |
+| `EXTRACT(WEEK FROM x)` (`ISOWEEK` in a `BIGQUERY` expression) | `.week_of_year()` |
 | `DATE_TRUNC('month', x)` | `.truncate('M')` (year to second) |
 | `CAST(x AS BIGINT / DOUBLE / DECIMAL / VARCHAR / BOOLEAN / DATE / TIMESTAMP / TIME)` | `.cast('int64' / 'float64' / ...)` |
 | `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)` | `_.count()`, `_.x.count()`, `_.x.nunique()` |
@@ -188,7 +188,9 @@ directions:
 Refused, with the reason in the warning: window functions, `FILTER (WHERE ...)`,
 `WITHIN GROUP`, `DISTINCT` inside anything but `COUNT`, nested aggregates, `x = NULL`
 (always unknown in SQL; Ibis would read it as `IS NULL`), day-of-week (Ibis numbers
-weekdays from Monday = 0, SQL engines disagree), `IN` over columns, method calls on
+weekdays from Monday = 0, SQL engines disagree), `EXTRACT(WEEK ...)` in a `BIGQUERY`
+expression (BigQuery counts weeks from Sunday; its `ISOWEEK` is what Ibis computes),
+`IN` over columns, method calls on
 constants, expressions that read no column, and on import `_.all(...)`, lambdas,
 `ibis.*` calls, struct field access, and keyword arguments to `.round()`.
 
