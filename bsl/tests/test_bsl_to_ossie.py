@@ -424,3 +424,13 @@ def test_keys_bsl_ignores_are_dropped_with_a_warning():
 def test_malformed_input_is_a_conversion_error(text, message):
     with pytest.raises(ConversionError, match=message):
         convert_bsl_to_ossie(text)
+
+
+def test_stashed_values_are_json_representable():
+    # `nonportable_extensions` data must be JSON: the validator rejects a date or a
+    # non-finite float, both of which YAML can hold in BSL's free-form metadata.
+    text = ("m:\n  table: t\n  dimensions:\n    d:\n      expr: _.d\n"
+            "      metadata: {since: 2024-01-31, ratio: .nan, cap: .inf}\n")
+    model, _ = _import(text)
+    assert stash_of(model["datasets"][0]["fields"][0]) == {
+        "metadata": {"since": "2024-01-31", "ratio": ".nan", "cap": ".inf"}}
