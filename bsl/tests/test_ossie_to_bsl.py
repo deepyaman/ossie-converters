@@ -228,14 +228,6 @@ def test_join_targets_precede_the_models_that_join_them():
     assert list(out) == ["c", "b", "a"]
 
 
-def test_a_relationship_cycle_is_an_error():
-    model = _model([_ds("a", _field("x"), _field("y")),
-                    _ds("b", _field("x"), _field("y"))],
-                   [_rel("ab", "a", "b", ["x"], ["x"]), _rel("ba", "b", "a", ["y"], ["y"])])
-    with pytest.raises(ConversionError, match="cycle"):
-        _export(model)
-
-
 def test_a_dataset_named_profile_is_an_error():
     with pytest.raises(ConversionError, match="profile"):
         _export(_model([_ds("profile")]))

@@ -127,6 +127,11 @@ def _convert(doc, model_name):
         for section in ("dimensions", "measures", "calculated_measures", "joins"):
             if not isinstance(cfg.get(section) or {}, dict):
                 raise ConversionError(f"model '{name}': '{section}' must be a mapping")
+            for key in cfg.get(section) or {}:
+                if not isinstance(key, str):
+                    kind = section[:-1].replace("_", " ")
+                    raise ConversionError(
+                        f"model '{name}': {kind} name {key!r} must be a string")
         configs[name] = cfg
     if not configs:
         raise ConversionError("the file defines no models")
@@ -194,7 +199,7 @@ def _convert_dataset(name, cfg, columns):
              "are not restricted by it")
 
     fields, entities = [], []
-    dimensions = {str(k): v for k, v in (cfg.get("dimensions") or {}).items()}
+    dimensions = cfg.get("dimensions") or {}
     scope = DimensionScope({dim_name: _expr(name, "dimension", dim_name, dim_cfg)
                             for dim_name, dim_cfg in dimensions.items()}, columns)
     for dim_name, dim_cfg in dimensions.items():
@@ -412,8 +417,8 @@ def _convert_measures(model, cfg, dataset, dataset_stash, columns):
                          untranslated=dataset_stash.get("extra_dimensions") or (),
                          columns=columns)
     taken = {f["name"] for f in dataset.get("fields") or []}
-    measures = {str(k): v for k, v in (cfg.get("measures") or {}).items()}
-    calcs = {str(k): v for k, v in (cfg.get("calculated_measures") or {}).items()}
+    measures = cfg.get("measures") or {}
+    calcs = cfg.get("calculated_measures") or {}
     exprs = {name: _expr(model, "measure", name, mcfg) for name, mcfg in measures.items()}
 
     # Measure name -> its dataset-scoped SQL, which a measure that names it inlines.
@@ -603,7 +608,6 @@ def _unique_metrics(metrics):
 def _convert_joins(model, cfg, configs, datasets, dataset_stash, *, taken):
     relationships = []
     for alias, jcfg in (cfg.get("joins") or {}).items():
-        alias = str(alias)
         reason = _unconvertible_join(jcfg, configs)
         if reason:
             warn(f"{model}.joins.{alias}", f"join not converted ({reason}); kept in the stash")

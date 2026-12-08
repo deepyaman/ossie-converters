@@ -331,7 +331,8 @@ invalid) when an input breaks one of these:
   number where a name does, an expression that is not an object of strings.
   `tests/test_malformed_input.py` replaces every value of the fixtures with every other
   kind of YAML value and requires each result to convert or raise this error;
-- import: a model has a key BSL does not accept, no string `table`, a `database` that is
+- import: a model, dimension, measure or join name is not a string; a model has a key
+  BSL does not accept, no string `table`, a `database` that is
   neither a string nor a list of strings, or a
   `dimensions`/`measures`/`calculated_measures`/`joins` section that is not a mapping;
   a dimension or measure is neither a string nor a mapping with `expr`; or the file
@@ -343,8 +344,7 @@ invalid) when an input breaks one of these:
 - export: a dataset `source` is a query (a BSL model reads one table) or not a dotted
   table name;
 - export: a relationship names an unknown dataset, a field its dataset does not
-  declare, or an unknown `cardinality`, or the relationships form a cycle (BSL resolves
-  joins in file order and cannot express one);
+  declare, or an unknown `cardinality`;
 - a `BORING_SEMANTIC_LAYER` extension's `data` is not an object, or one of the keys
   export acts on (`table`, `database`, `alias`, `how`, `expr`, `metadata`, the
   `extra_*` sections and the boolean markers) is the wrong kind. Keys that only carry
@@ -384,6 +384,9 @@ outside the table: parked on import, dropped with a warning on export.
   pins this behaviour, so it fails when a BSL release adds support
   ([boring-semantic-layer#309](https://github.com/boringdata/boring-semantic-layer/pull/309))
   and the converter can then decompose such metrics.
+- **Duplicate names.** Two datasets of one name are an error. A second field of one
+  name on a dataset, and a metric whose name its model already uses, are dropped with a
+  warning.
 - **Metrics BSL cannot hold.** A measure reads a plain table, so a metric that calls
   `AGG(source.measure)` is dropped with a warning, as is a model-scoped metric that
   mixes `AGG(dataset.metric)` with fields or other aggregates. A metric whose name is
@@ -431,7 +434,10 @@ outside the table: parked on import, dropped with a warning on export.
   joins (`how` other than `left` is rejected by BSL itself) and `cross` joins have no
   Ossie form, so both are kept in the stash on import. Multi-column and self
   relationships, and relationships on a computed field, have no BSL join and are dropped
-  with a warning. A relationship's `ai_context` is dropped. A relationship whose name is
+  with a warning. So is a relationship that closes a cycle (`a` joins `b` and `b` joins
+  `a`): BSL builds joins in file order and cannot load models that join each other, so
+  the later relationship is dropped and the warning names the cycle. A relationship's
+  `ai_context` is dropped. A relationship whose name is
   not the one import would give it back (`<from>_to_<to>`, or the join alias) is warned
   about.
 - **Window metrics**, such as TPC-DS's `cumulative_sales`, have no BSL measure and are

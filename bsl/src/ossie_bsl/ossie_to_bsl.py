@@ -248,6 +248,10 @@ class _Exporter:
         plans, kept = {}, []
         for field in ds.get("fields") or []:
             fname = require_str(field, "name", f"{scope} field")
+            if fname in plans or any(fname == other["name"] for other in kept):
+                warn(f"{name}.{fname}", "a field of this name is already defined on "
+                     "the dataset; the later one is dropped")
+                continue
             if self._is_column_only(name, field):
                 # A join key import declared as a field; BSL reads the column itself.
                 kept.append(field)
@@ -610,6 +614,13 @@ class _Exporter:
                      "ManyToOne")
             stash = read_stash(rel)
             declaring, target = src, dst
+            path = _join_path(edges, target, declaring)
+            if path is not None:
+                # `target` already joins its way to `declaring`.
+                chain = " -> ".join([declaring, *path])
+                warn(scope, f"closes a cycle of joins ({chain}); Boring Semantic Layer "
+                     "builds joins in file order and cannot load one; dropped")
+                continue
             join = {"model": target}
             # An absent `type` means `one` to BSL; import notes when it was absent.
             if JOIN_TYPES[cardinality] != "one" or stash.get("type", "one") is not None:
@@ -680,13 +691,25 @@ class _Exporter:
         done = []
         while len(done) < len(names):
             ready = [n for n in names if n not in done and after[n] <= set(done)]
-            if not ready:
-                cycle = sorted(n for n in names if n not in done)
-                raise ConversionError(
-                    f"relationships form a cycle among {cycle}; Boring Semantic Layer "
-                    "resolves joins in file order and cannot express it")
-            done.append(ready[0])
+            # Relationships never form a cycle here (the one that would close it was
+            # dropped), so the only cycle left is through a join import parked, which
+            # is written back as it was: BSL could not load that file either.
+            done.append(ready[0] if ready else next(n for n in names if n not in done))
         self.order = done
+
+
+def _join_path(edges, start, goal):
+    """The models from `start` to `goal` along the joins declared so far, both ends
+    included, or None when `start` does not reach `goal`. `edges` holds
+    (target, declaring model) pairs."""
+    paths = [[start]]
+    while paths:
+        path = paths.pop()
+        if path[-1] == goal:
+            return path
+        paths.extend([*path, target] for target, declaring in edges
+                     if declaring == path[-1] and target not in path)
+    return None
 
 
 # Data types for which an unset `dimension.is_time` defaults to true (core-spec).

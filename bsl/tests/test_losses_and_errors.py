@@ -108,6 +108,43 @@ def test_each_relationship_level_loss_is_named():
     assert out["a"]["joins"]["b"]["model"] == "b"
 
 
+def test_a_second_field_of_one_name_is_dropped_with_a_warning():
+    out, caught = _export(_model(_ds("t", _f("x", "a"), _f("x", "b"), _f("y"))))
+    assert out["t"]["dimensions"] == {"x": "_.a", "y": "_.y"}
+    assert caught == ["[t.x] a field of this name is already defined on the dataset; "
+                      "the later one is dropped"]
+
+
+def test_a_relationship_that_closes_a_cycle_is_dropped_with_a_warning():
+    """BSL builds joins in file order and cannot load models that join each other.
+    Like every other relationship BSL cannot hold, the one that closes the cycle is
+    dropped with a warning rather than failing the whole export."""
+    def rel(name, src, dst):
+        return {"name": name, "from": src, "to": dst, "from_columns": ["id"],
+                "to_columns": ["id"]}
+
+    out, caught = _export(_model(_ds("a"), _ds("b"), _ds("c"), relationships=[
+        rel("a_to_b", "a", "b"), rel("b_to_c", "b", "c"), rel("c_to_a", "c", "a")]))
+    assert list(out) == ["c", "b", "a"]
+    assert set(out["a"]["joins"]) == {"b"} and set(out["b"]["joins"]) == {"c"}
+    assert "joins" not in out["c"]
+    assert caught == [
+        "[relationship 'c_to_a'] closes a cycle of joins (c -> a -> b -> c); Boring "
+        "Semantic Layer builds joins in file order and cannot load one; dropped"]
+
+
+def test_a_bsl_file_whose_models_join_each_other_exports_after_import():
+    text = ("a:\n  table: a\n  joins:\n"
+            "    b: {model: b, type: one, left_on: id, right_on: id}\n"
+            "b:\n  table: b\n  joins:\n"
+            "    a: {model: a, type: one, left_on: id, right_on: id}\n")
+    model, caught = _import(text)
+    assert caught == [] and len(model["relationships"]) == 2
+    out, caught = _export(model)
+    assert len(caught) == 1 and "closes a cycle of joins (b -> a -> b)" in caught[0]
+    assert "joins" in out["a"] and "joins" not in out["b"]
+
+
 def test_a_primary_key_that_is_not_a_dimension_is_dropped_with_a_warning():
     _, caught = _export(_model(_ds("t", primary_key=["missing"])))
     assert caught == ["[dataset 't'] primary_key ['missing'] names no field that becomes "
@@ -294,6 +331,13 @@ def test_count_inside_a_calculated_measure_is_refused():
         ("t: {table: t, dimensions: {d: {expr: _.d, description: 5}}}\n",
          "description must be a string"),
         ("profile: x\n", "defines no models"),
+        # A name that is not a string is refused wherever it appears, not stringified.
+        ("t: {table: t, dimensions: {null: _.a}}\n", "dimension name None must be a string"),
+        ("t: {table: t, dimensions: {2024-01-01: _.a}}\n", "must be a string"),
+        ("t: {table: t, measures: {1: _.a.sum()}}\n", "measure name 1 must be a string"),
+        ("t: {table: t, calculated_measures: {true: _.a}}\n",
+         "calculated measure name True must be a string"),
+        ("t: {table: t, joins: {5: {model: t}}}\n", "join name 5 must be a string"),
     ],
 )
 def test_import_refuses_with_a_reason(text, message):
