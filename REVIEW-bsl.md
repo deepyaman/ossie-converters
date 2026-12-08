@@ -782,3 +782,181 @@ Checked against this converter; where it already avoids the mistake I say so.
     complex expressions are serialised "via Ibis's SQL compiler"; the code does not do
     that. This README is far more accurate, with B1's "checked against BSL 0.3.19" and
     S9's "every expression ... compared" as the two claims to correct.
+
+---
+
+## Resolution
+
+Fixes are 19 commits on `bsl-converter-ossie-0.3`, `3059cab..60936d1`, each pushed
+fast-forward. Nothing was rebased or force-pushed; `bsl-converter` and `main` were not
+touched; no pull request or issue was opened or commented on. This section is the only
+change to this branch.
+
+**Totals: 32 findings fixed, 4 not changed (M10 and M11 skipped by choice; M13 and M19
+need no change), 0 disputed.** Every finding that was run reproduced. Two fixes go less
+far than the review's stronger suggestion, with reasons (S2, S8), and three are partial
+(M3, M5, M7).
+
+### Per finding
+
+"Reproduced" means I ran the review's input, or a failing test of it, before changing
+anything.
+
+| | Reproduced | Outcome | Commit |
+|---|---|---|---|
+| **B1** | Yes, and BSL's rule is wider than stated (see below) | Fixed | `0569a35` |
+| **B2** | Yes | Fixed: stash kept, import now warns. Not folded into metrics (no precedent) | `779411d` |
+| **B3** | Yes (5 failing tests incl. the shared locale test) | Fixed | `a7bd856` |
+| **S1** | Yes | Fixed: `SUM(CAST(c AS INT))`, as Ibis compiles it | `5cc56ee` |
+| **S2** | Yes | Fixed: `+` decided from context; warns where nothing decides. Not parked | `5cc56ee` |
+| **S3** | Yes | Fixed: `WEEK` refused in `BIGQUERY`, `ISOWEEK` accepted | `c697cd7` |
+| **S4** | Yes (all three cases) | Fixed | `dcc6db6` |
+| **S5** | Yes (every row of the table) | Fixed | `dcc6db6` |
+| **S6** | Yes | Fixed by documenting, the review's second option; the value test asserts the difference | `5cc56ee`, `8fbd470` |
+| **S7** | Yes | Fixed, in its own commit | `79897fa` |
+| **S8** | Yes: 26 failing tests, 814 escapes in my sweep | Fixed, except pass-through stash values (below) | `472c974` |
+| **S9** | Yes (mutants survived the gate) | Fixed | `8fbd470` |
+| **S10** | Yes (text mutants survived) | Fixed, except the generator still builds SQL with the converter's own translator | `3f7064d`, `fe17ca5` |
+| **S11** | Yes | Fixed | `3f7064d`, `8fbd470` |
+| **S12** | Yes | Fixed | `cd354c3` |
+| **S13** | Fact yes | Fixed, following Solid | `3f46354` |
+| **M1** | Yes | Fixed: later field dropped with a warning | `3ba2dbc` |
+| **M2** | Yes | Fixed: refused | `13e3b9e` |
+| **M3** | Yes | Partly: `COUNT(1)` is `_.count()`; `SUM(1)` is still refused | `13e3b9e` |
+| **M4** | Yes | Fixed: constant `/ 0` and constant `%` refused | `13e3b9e` |
+| **M5** | Yes | Partly: `CASE` without `ELSE` translates; typed literals and `CURRENT_DATE` stay refused (a BSL expression cannot call `ibis.date`), now with an accurate reason and a README entry | `13e3b9e` |
+| **M6** | By reading | Documented in the README | `5cc56ee` |
+| **M7** | Yes, a concrete case: a field named `on` was referenced as `"on"`, which the spec validator rejects | Partly: that case fixed; two names differing only in case are documented, not solved | `fe17ca5` |
+| **M8** | Yes | Fixed: non-string names raise | `3ba2dbc` |
+| **M9** | Yes | README corrected | `60936d1` |
+| **M10** | Yes | Skipped: Solid, Cube, Snowflake and Omni all write `_v` and ignore it on read | — |
+| **M11** | Yes | Skipped: a join is parked *because* its target is missing, so replaying it is the faithful output | — |
+| **M12** | Yes | Fixed: the relationship closing a cycle is dropped with a warning | `3ba2dbc` |
+| **M13** | — | No code change | — |
+| **M14** | Yes | Fixed: order-independent rule test, derandomized Hypothesis, `chance(p)` honours `p` | `8fbd470`, `3f7064d` |
+| **M15** | Yes (visible in the suite's output) | README note | `60936d1` |
+| **M16** | By reading | README note | `5cc56ee` |
+| **M17** | Yes | BSL row added to the interop README. The apache/ossie registration is out of scope and not done | `8edbdad` |
+| **M18** | By reading the fixture | Fixed: tables and three measures renamed, time dimension moved, header reworded | `05c139b` |
+| **M19** | — | No code change | — |
+| **M20** | Yes | Fixed, following Solid: typed tags in the stash | `037ce1a` |
+
+### What the fixes found that the review did not
+
+1. **BSL resolves measure names too.** Pinned against BSL 0.3.19: a name is a table
+   column first, then (in a measure) another measure, then a dimension. A measure may
+   name a measure declared later, may not mix one with an aggregate or a column, and may
+   not name a calculated measure. Import inlines such a measure like a calculated one and
+   writes it back under `measures`.
+2. **A join key proves a column.** Join keys are always columns, so import uses them as
+   schema evidence alongside "a dimension that reads its own name".
+3. **`_.late.sum()` over a boolean dimension** hit S1 through B1 (`SUM(late)`); it is
+   now `SUM(CAST(late AS INT))`.
+4. **A field named with a keyword** (`on`) produced a metric the spec validator rejects.
+5. **The "negative `substr` start" refusal was unreachable**: `-1` is a unary minus.
+6. **Ibis floors `SECOND` on Postgres**; the oracle needed a rule once every date part
+   had a row.
+7. **BSL computes a bare measure name over joined rows.** On a model with joins,
+   `credit` gave 300 where `customers.credit` gave 100. This is BSL, not the converter;
+   the README now says to query `model.measure`.
+
+### Test counts
+
+Verified by running, in this session:
+
+| Suite | Before | After |
+|---|---|---|
+| `bsl`: `uv sync --locked`, `uv run pytest` (Python 3.13) | 1525 passed, 1 skipped | 1778 passed, 1 skipped (the gated module) |
+| same on Python 3.11 and 3.14 | not run | 1778 passed, 1 skipped on each |
+| `bsl` with `--extra bsl --python 3.13` | 1717 passed | 2252 passed |
+| `interop`: `uv run pytest tests` | not run | 414 passed, 52 skipped (skips are other converters' prerequisites and a missing `duckdb`) |
+| `python -m interop --converters bsl` | not run | no FAIL, no EMPTY |
+| `dev/check-issue-templates` | — | passed |
+| `dev/check-license` (RAT 0.17, JDK 21) | — | passed |
+| `uv lock --check` in `bsl/` | — | passed |
+| `ossie/validation/validate.py` on four converter outputs | — | PASSED, no warnings |
+
+`tests/fixtures/tpcds_bsl.yml` went from 537 lines to 471. The three
+`metadata.ossie.expression` copies left are model-scoped metrics, which always carry
+theirs.
+
+Mutants: the 15 I took from S9 to S11 and 8 text/refusal mutants from S10 and S11 are
+all killed without the extra. A ninth (a YAML 1.1 word list in the loader's regex) is
+equivalent, because the resolver never consults it for `y`, `n` or `o`. I did not
+re-run the reviewers' 83.
+
+### Design choices and the precedent for each
+
+- **B1.** Known column: no dimension or measure has the name, a join uses it as a key,
+  or the dimension or measure of that name reads it. Otherwise a dimension name is the
+  dimension (field reference in a metric, inlined in a field). No precedent; this is the
+  default in the brief, extended to measures. Export stores the Ossie expression whenever
+  import would read the text differently, and import takes a stored expression that
+  still matches as it is, so `Ossie -> BSL -> Ossie` does not depend on the rule.
+- **B2.** Stash and warn. Lightdash keeps `sql_filter` in its extension and reports
+  `ROW_FILTER_NOT_PORTABLE`; Omni and Snowflake keep view and table filters in theirs.
+  Databricks has no import of a view-level filter: `wrap` keeps the metric view as the
+  dataset's source. No accepted converter folds a row filter into metrics.
+- **B3.** Solid's CLI shape, `encoding="utf-8"`. The shared test is wired as Omni's is.
+- **S1.** `CAST(c AS INT)`, not `CASE ... ELSE 0`: it is what Ibis emits on DuckDB,
+  Postgres, Snowflake and BigQuery, it keeps Ibis's NULL handling for `mean`, and export
+  can read it back. `MIN`/`MAX`/`MEDIAN` of a condition are refused.
+- **S2.** Warn, not park. Parking would park every `_.price + _.tax`. The warning fires
+  only when neither an operand nor the use decides.
+- **S5.** Solid's `split_source` and `is_query`: quote-aware parts, query decided by
+  parsing. Unquoted parts stay permissive (BigQuery project ids have hyphens).
+- **S6.** Documented, not refused: `CONCAT` and `+` agree on Snowflake, BigQuery and
+  Databricks, and the spec does not define `CONCAT` with NULL.
+- **S7.** Top-level `sql` only. The spec calls it the primary portable form and other
+  dialect entries undefined to Ossie. ThoughtSpot (#215) writes the same string to `sql`
+  *and* `ANSI_SQL`; Cube (#186) writes native SQL under a dialect entry, which is a
+  different case. Omni and Sigma, which #215 cites as reading only dialect entries, read
+  `sql` today (inferred from their source, not run).
+- **S8.** Shape checked once at the boundary; no blanket `except`. The sweep follows
+  Solid's, but converts parsed documents: YAML took three quarters of the time.
+- **S12, S13, M20.** Solid, as it stood after #83.
+- **M10.** Left alone, as four accepted converters do.
+- **M12.** Warn and drop, like every other relationship BSL cannot hold.
+
+### Decisions that still need the author
+
+1. **S7: `sql` alone, or `sql` plus an `ANSI_SQL` copy as ThoughtSpot does?** A consumer
+   that reads only dialect entries sees no expression in an imported document. `79897fa`
+   is its own commit, but it does not revert cleanly now: one conflict in the regenerated
+   `flights_ossie.yaml`, and tests written after it read the top-level `sql`. I did not
+   run the suite on a revert.
+2. **B1's remaining assumption** (a column hidden behind a computed dimension or a
+   measure of the same name) is documented, not warned about. A warning on every measure
+   over a named dimension seemed too noisy to be read.
+3. **B2: fold the filter into metrics?** It would make imported numbers match BSL, and
+   no accepted converter does it.
+4. **S2: warn or park** an undecided `+`.
+5. **S8: `is_entity`, `is_event_timestamp`, `is_time_dimension`, `smallest_time_grain`,
+   `derived_dimensions`, `profile` and `filter` in a stash are written back unvalidated.**
+   BSL reads them loosely (any truthy value), and import stashes what the file had, so
+   rejecting them on export would break files import accepts.
+6. **M17.** `BORING_SEMANTIC_LAYER` is still not in apache/ossie's `extensions/vendors.md`,
+   while the root README lists it under vendors the spec defines.
+7. **`STASH_VERSION` is still 1** although the stash gained `derived` and typed tags.
+   Nothing is released, so I did not bump it.
+8. **Two module-level functions were added**, `bsl_to_ossie.convert_document` and
+   `ossie_to_bsl.convert_document`, for the sweep. They are not exported from the package.
+9. **The branch is one commit behind `upstream/main`** (`b5b08ac`), as when reviewed.
+10. **Not done, from the draft comparison:** a README sentence pointing composite keys
+    at BSL's Python API, an `export` then `from_yaml` example, and whether
+    `is_event_timestamp` is a time role.
+
+### Verified by running, and inferred
+
+Run here: every reproduction above; both `bsl` suites; the three Python versions; the
+interop tests and the `bsl` interop run; both `dev/` checks; `uv lock --check`;
+`validate.py`; the mutants listed; BSL's name rules, filter behaviour and join numbers
+on BSL 0.3.19, Ibis 11.0.0 and DuckDB.
+
+Inferred, not run: that Omni and Sigma read a top-level `sql`; what Lightdash, Omni,
+Snowflake and Databricks do with a filter; everything about Solid, Cube and ThoughtSpot
+(read from this checkout and commit messages, as the review did; maintainer comments
+were not read). Value checks ran on DuckDB only, where `/` is already true division.
+The `bsl` extra was run on Python 3.13 only. In the interop run the two `flights` cases
+show LOSSY because `uv` prints a deprecation warning to stderr in this sandbox; the
+TPC-DS case shows 26 issues for the same reason (25 losses plus that line).
