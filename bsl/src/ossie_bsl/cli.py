@@ -28,6 +28,7 @@ that drop information emit warnings to stderr.
 import argparse
 import pathlib
 import sys
+import warnings
 
 from ._common import ConversionError
 from .bsl_to_ossie import convert_bsl_to_ossie
@@ -55,15 +56,26 @@ def _build_parser():
     return parser
 
 
+def _show_warning(message, category, filename, lineno, file=None, line=None):
+    """Print a conversion warning as one plain stderr line, without the source
+    location Python would add."""
+    print(f"Warning: {message}", file=sys.stderr)
+
+
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     try:
         with open(args.input) as fh:
             text = fh.read()
-        if args.command == "export":
-            out = convert_ossie_to_bsl(text)
-        else:
-            out = convert_bsl_to_ossie(text, model_name=args.name or pathlib.Path(args.input).stem)
+        with warnings.catch_warnings():
+            # "always": the default filter shows a repeated message once per process.
+            warnings.simplefilter("always")
+            warnings.showwarning = _show_warning
+            if args.command == "export":
+                out = convert_ossie_to_bsl(text)
+            else:
+                out = convert_bsl_to_ossie(
+                    text, model_name=args.name or pathlib.Path(args.input).stem)
     except (ConversionError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1

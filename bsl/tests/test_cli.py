@@ -40,10 +40,42 @@ def test_export_writes_the_output_file(tmp_path, capsys):
     assert parse(out.read_text()) == parse((FIXTURES / "flights_bsl.yml").read_text())
 
 
-def test_warnings_go_to_stderr(capsys):
-    with pytest.warns(UserWarning):
+def test_warnings_go_to_stderr_as_plain_lines(capsys):
+    assert main(["export", "-i", str(TPCDS)]) == 0
+    captured = capsys.readouterr()
+    assert "store_sales:" in captured.out
+    assert "Warning" not in captured.out
+    lines = captured.err.splitlines()
+    assert "Warning: [model] ai_context dropped" in lines
+    # One line per loss: no source path, no line of converter code.
+    assert all(line.startswith("Warning: [") for line in lines), lines
+    assert len(lines) == 25
+
+
+def test_a_repeated_loss_is_reported_every_time(tmp_path, capsys):
+    """Python's default filter shows an identical message once per process."""
+    for _ in range(2):
         assert main(["export", "-i", str(TPCDS)]) == 0
-    assert "store_sales:" in capsys.readouterr().out
+        assert len(capsys.readouterr().err.splitlines()) == 25
+
+
+def test_the_cli_leaves_the_callers_warning_handling_alone():
+    import warnings
+    before = warnings.showwarning
+    main(["export", "-i", str(TPCDS), "-o", "/dev/null"])
+    assert warnings.showwarning is before
+
+
+def test_losses_are_conversion_warnings():
+    import warnings
+
+    from ossie_bsl import ConversionWarning, convert_ossie_to_bsl
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ConversionWarning)
+        convert_ossie_to_bsl(TPCDS.read_text(encoding="utf-8"))
+    assert len(caught) == 25
+    assert all(w.category is ConversionWarning for w in caught)
+    assert issubclass(ConversionWarning, UserWarning)
 
 
 @pytest.mark.parametrize(

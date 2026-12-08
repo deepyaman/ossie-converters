@@ -90,9 +90,20 @@ class ConversionError(Exception):
     """Raised when an input cannot be converted."""
 
 
+class ConversionWarning(UserWarning):
+    """Something a conversion dropped, parked or could not carry, naming the element.
+
+    The CLI prints these on stderr. A caller of the Python API records them with
+    `warnings.catch_warnings(record=True)` and
+    `warnings.simplefilter("always", ConversionWarning)`: under Python's default
+    filter a message identical to one already shown in the process is not shown
+    again, so a caller converting several files would miss repeats.
+    """
+
+
 def warn(scope, msg):
     """Report information lost in conversion. The CLI shows these on stderr."""
-    warnings.warn(f"[{scope}] {msg}", stacklevel=2)
+    warnings.warn(f"[{scope}] {msg}", ConversionWarning, stacklevel=2)
 
 
 def require(obj, key, what):

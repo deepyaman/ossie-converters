@@ -21,12 +21,13 @@ Layer YAML models. Pure offline string-in / string-out transforms.
     from ossie_bsl import convert_ossie_to_bsl, convert_bsl_to_ossie
 """
 
-from ._common import ConversionError
+from ._common import ConversionError, ConversionWarning
 from .bsl_to_ossie import convert_bsl_to_ossie
 from .ossie_to_bsl import convert_ossie_to_bsl
 
 __all__ = [
     "ConversionError",
+    "ConversionWarning",
     "convert_bsl_to_ossie",
     "convert_ossie_to_bsl",
 ]

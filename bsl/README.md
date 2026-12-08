@@ -60,7 +60,8 @@ ossie-bsl export -i model.yaml -o models.yml                  # Apache Ossie -> 
 ossie-bsl import -i models.yml -o model.yaml [--name my_model]  # BSL -> Apache Ossie
 ```
 
-With no `-o`, output goes to stdout. Warnings go to stderr. `--name` sets the Ossie
+With no `-o`, output goes to stdout. Each loss is one `Warning: [element] ...` line on
+stderr. `--name` sets the Ossie
 model name; it defaults to the input file name without its extension. Errors print
 `Error: ...` and exit with status 1.
 
@@ -73,9 +74,20 @@ bsl_yaml = convert_ossie_to_bsl(ossie_yaml_str)
 ossie_yaml = convert_bsl_to_ossie(bsl_yaml_str, model_name="flights")
 ```
 
-Warnings are issued through Python's `warnings` module, each prefixed with the element it
+Losses are issued through Python's `warnings` module as `ConversionWarning` (a
+`UserWarning`, exported next to `ConversionError`), each prefixed with the element it
 concerns (`[metric 'cumulative_sales'] window function has no Boring Semantic Layer
-measure; dropped`).
+measure; dropped`). Python's default filter shows an identical message once per process,
+so a caller converting several files should record them:
+
+```python
+import warnings
+from ossie_bsl import ConversionWarning
+
+with warnings.catch_warnings(record=True) as caught:
+    warnings.simplefilter("always", ConversionWarning)
+    bsl_yaml = convert_ossie_to_bsl(ossie_yaml_str)
+```
 
 ## Mapping
 
