@@ -562,6 +562,10 @@ class _Builder:
     def keyword_literal(self, node, kind, what):
         if node is None:
             return None
+        if (kind is int and isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and type(node.operand.value) is int):
+            return -node.operand.value
         if not (isinstance(node, ast.Constant) and isinstance(node.value, kind)
                 and not isinstance(node.value, bool)):
             raise Untranslatable(f"`{what}` must be a literal {kind.__name__}")

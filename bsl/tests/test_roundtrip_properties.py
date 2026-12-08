@@ -33,9 +33,13 @@ _safe_text = st.from_regex(r"[A-Za-z0-9]([A-Za-z0-9 ]{0,18}[A-Za-z0-9])?", fullm
 # A column-style identifier, including Python keywords and `_`-prefixed names.
 _colident = st.from_regex(r"[a-z_][a-z0-9_]{0,7}", fullmatch=True)
 
+# Derandomized: CI draws the same examples on every run, so a failure is the change
+# under test and not the luck of the draw. The seeded sweep in test_roundtrip.py is
+# where coverage is widened deliberately.
 _SETTINGS = settings(
     max_examples=200,
     deadline=None,
+    derandomize=True,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large],
 )
 
@@ -47,7 +51,10 @@ class _HypothesisRnd:
         self._draw = draw
 
     def chance(self, p=0.5):
-        return self._draw(st.booleans())
+        # A draw from [0, 1) compared with `p`, as the seeded generator does, so both
+        # build the same distribution of shapes.
+        return self._draw(st.floats(min_value=0, max_value=1, exclude_max=True,
+                                    allow_nan=False)) < p
 
     def count(self, lo, hi):
         return self._draw(st.integers(min_value=lo, max_value=hi))
