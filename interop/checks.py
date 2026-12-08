@@ -262,6 +262,15 @@ def _additional_members(data, native_format):
             for page in data.get("pages") or []
             for element in page.get("elements") or []
         )
+    if native_format == "bsl":
+        # A Boring Semantic Layer file maps each model name to its model; a top-level
+        # `profile` is connection settings, not a model.
+        return sum(
+            len(model.get(key) or {})
+            for name, model in data.items()
+            if name != "profile" and isinstance(model, dict)
+            for key in ("dimensions", "measures", "calculated_measures")
+        )
     if native_format == "solid":
         # A Solid export holds one model under `semantic_model`: table columns are its
         # dimensions and facts, and metrics are one model-level list.

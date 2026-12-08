@@ -46,6 +46,17 @@ converters:
     output: file
     fixtures: {}
     import_skip: No native-to-Ossie importer is implemented in this converter.
+  bsl:
+    cwd: bsl
+    toolchain: uv
+    prepare: [uv, sync, --locked, --no-dev]
+    import: [uv, run, --no-sync, ossie-bsl, import, -i, '{input}', -o, '{output}']
+    export: [uv, run, --no-sync, ossie-bsl, export, -i, '{input}', -o, '{output}']
+    native_format: bsl
+    output: file
+    fixtures:
+      tpcds: bsl/tests/fixtures/tpcds_bsl.yml
+      flights: bsl/tests/fixtures/flights_bsl.yml
   cube:
     cwd: cube
     toolchain: uv

@@ -119,6 +119,7 @@ NATIVE_SHAPES = {
     **dict.fromkeys(
         (
             "atlan",
+            "bsl",
             "dbt",
             "databricks",
             # The Databricks converter's native artifact is an Ossie model: Databricks

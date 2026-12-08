@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[2]
     "name",
     [
         "atlan",
+        "bsl",
         "gooddata",
         "honeydew",
         "lightdash",
@@ -66,6 +67,7 @@ def test_registered_native_sources_have_real_members(name):
     "fmt",
     [
         "atlan",
+        "bsl",
         "gooddata",
         "hex",
         "honeydew",
