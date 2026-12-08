@@ -21,7 +21,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "apache-ossie-bsl"
-version = "0.2.0.dev0"
+version = "0.3.0.dev0"
 description = "Bidirectional converter between Apache Ossie semantic models and Boring Semantic Layer YAML models"
 authors = [{ name = "Apache Software Foundation", email = "dev@ossie.apache.org" }]
 requires-python = ">=3.11"
@@ -41,9 +41,10 @@ classifiers = [
 dependencies = [
     "PyYAML>=6.0",
     # Expression handling: parsing Ossie SQL into a tree that is translated to Ibis
-    # deferred text, and rendering the reverse translation back to SQL. Same pin as
-    # the Microsoft, Snowflake and NVIDIA Auto Ontology converters.
-    "sqlglot>=30.12.0",
+    # deferred text, and rendering the reverse translation back to SQL. 30.19.0 is the
+    # first release that parses `AGG(...)` as its own node, which metric scoping (and
+    # the spec's validator) relies on; the Databricks converter has the same floor.
+    "sqlglot>=30.19.0",
 ]
 
 [project.optional-dependencies]
@@ -51,7 +52,7 @@ dependencies = [
 # output with BSL and uses Ibis as an oracle over the expression tables. The converter
 # never imports either. Not installed in CI: `uv sync --extra bsl` to run the gate.
 bsl = [
-    "boring-semantic-layer>=0.3.18",
+    "boring-semantic-layer>=0.3.19",
     "ibis-framework[duckdb]<12",
 ]
 
