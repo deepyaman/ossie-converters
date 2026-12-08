@@ -219,8 +219,9 @@ Where the two sides differ in meaning, the translation follows BSL, because the 
 side is what runs:
 
 - **Division:** Ibis `/` always returns a float, which is what `OSSIE_SQL_2026` defines
-  `/` to be (true division). SQL `/` on two integers truncates on some engines, so an
-  `ANSI_SQL` or warehouse expression can mean something else there.
+  `/` to be (true division), so import and the export of a top-level `sql` are exact.
+  SQL `/` on two integers truncates on some engines, so an `ANSI_SQL` or warehouse
+  expression that export reads can mean something else there.
 - **TRIM:** Ibis `.strip()` removes all leading and trailing whitespace, which is what
   the Ossie spec defines `TRIM` to do. Some engines remove only spaces.
 - **APPROX_COUNT_DISTINCT:** on backends without an approximate count (Postgres),
@@ -237,7 +238,7 @@ side is what runs:
 
 When re-translating an exported expression would not reproduce the original Ossie text
 (`EXTRACT(YEAR FROM x)` comes back as `YEAR(x)`, a field reference comes back as the
-field's expression), or the expression is anything but a single `ANSI_SQL` entry, the
+field's expression), or the expression is anything but a lone top-level `sql`, the
 original is kept verbatim in `metadata.ossie.expression` and restored on import, unless
 the BSL `expr` has since been edited.
 
@@ -248,10 +249,25 @@ the `nonportable_dialects`: `OSSIE_SQL_2026`, `ANSI_SQL`, and the first of `SNOW
 `DATABRICKS` or `BIGQUERY`. Any other dialect is opaque and the field or metric is
 dropped with a warning.
 
-Import writes one `ANSI_SQL` entry in `nonportable_dialects`, as the Solid, Cube, Omni
-and Snowflake importers in this repository do, because several exporters here read only
-the dialect entries. An expression that arrived as a top-level `sql` therefore travels
-through BSL in `metadata.ossie.expression` and comes back as it was.
+Import writes the expression's portable top-level `sql`, and nothing else. A BSL
+expression is Ibis deferred text, so what import produces is its own translation, and
+that translation is written in `OSSIE_SQL_2026`: `source.column`, `STARTSWITH` /
+`ENDSWITH` / `CONTAINS`, `MEDIAN`, `APPROX_COUNT_DISTINCT`, `/` as true division and
+`TRIM` of all whitespace are that language's, not standard SQL's. Labelling it
+`ANSI_SQL`, whose semantics the spec leaves undefined, would claim less than is true
+and something different from what is meant. `tests/test_ibis_to_sql.py` checks every
+shape import can emit against the spec's validator and looks every function up in
+`core-spec/expression_language.md`.
+
+A consumer that reads only `nonportable_dialects` entries sees no expression in a
+document this converter imported. The ThoughtSpot importer writes the same string to
+`sql` and to an `ANSI_SQL` entry for that reason; this one does not, because the two
+labels do not mean the same thing for this SQL.
+
+Export treats a document that uses only `sql` as what import writes, so its dimensions
+and measures carry nothing extra (`id: _.id`). An expression with any dialect entry,
+including a lone `ANSI_SQL` one, travels through BSL in `metadata.ossie.expression` and
+comes back as it was.
 
 ### Design rule: expressions are translated by table, not compiled
 

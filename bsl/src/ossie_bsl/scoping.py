@@ -47,7 +47,7 @@ difference:
 from sqlglot import exp
 
 from . import ibis_to_sql, sql_to_ibis
-from ._common import DIALECT_ANSI, SOURCE_QUALIFIER, pick_expression
+from ._common import DIALECT_OSSIE_SQL, SOURCE_QUALIFIER, pick_expression
 
 
 def join_key_columns(configs):
@@ -300,7 +300,7 @@ class DatasetScope:
     def calculated_to_sql(text, measures, notes=None):
         """Translate a BSL calculated measure, inlining the measures it names.
         `measures` maps each usable measure name to its SQL."""
-        trees = {name: sql_to_ibis.parse_sql(sql, DIALECT_ANSI)
+        trees = {name: sql_to_ibis.parse_sql(sql, DIALECT_OSSIE_SQL)
                  for name, sql in measures.items()}
         return ibis_to_sql.translate(text, measures=trees, calculated=True, notes=notes)
 

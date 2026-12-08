@@ -25,26 +25,18 @@ datasets:
   fields:
   - name: code
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: code
+      sql: code
   - name: name
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: name
+      sql: name
     description: Registered company name
   - name: nickname
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: nickname
+      sql: nickname
   metrics:
   - name: carrier_count
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: How many airlines
 - name: aircraft_models
   source: aircraft_models_tbl
@@ -52,36 +44,24 @@ datasets:
   fields:
   - name: aircraft_model_code
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: aircraft_model_code
+      sql: aircraft_model_code
   - name: manufacturer
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: manufacturer
+      sql: manufacturer
   - name: model
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: model
+      sql: model
   - name: seats
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: seats
+      sql: seats
   metrics:
   - name: model_count
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: How many distinct models
   - name: total_seats
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(seats)
+      sql: SUM(seats)
     description: Seats summed over models
 - name: aircraft
   source: aircraft_tbl
@@ -89,25 +69,17 @@ datasets:
   fields:
   - name: tail_num
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: tail_num
+      sql: tail_num
   - name: aircraft_model_code
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: aircraft_model_code
+      sql: aircraft_model_code
   - name: aircraft_serial
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: aircraft_serial
+      sql: aircraft_serial
   metrics:
   - name: aircraft_count
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: How many airframes
 - name: airports
   source: airports_tbl
@@ -115,57 +87,37 @@ datasets:
   fields:
   - name: code
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: code
+      sql: code
   - name: full_name
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: full_name
+      sql: full_name
   - name: city
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: city
+      sql: city
   - name: state
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: state
+      sql: state
   - name: fac_type
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: fac_type
+      sql: fac_type
     description: Airport, heliport, seaplane base and so on
   - name: elevation
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: elevation
+      sql: elevation
   - name: latitude
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: latitude
+      sql: latitude
   - name: longitude
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: longitude
+      sql: longitude
   metrics:
   - name: airport_count
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: How many facilities
   - name: highest_elevation
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: MAX(elevation)
+      sql: MAX(elevation)
     description: Elevation of the highest facility, in feet
 - name: flights
   source: flights_tbl
@@ -173,37 +125,25 @@ datasets:
   fields:
   - name: carrier
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: carrier
+      sql: carrier
   - name: tail_num
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: tail_num
+      sql: tail_num
   - name: origin
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: origin
+      sql: origin
     description: Airport code the leg departs from
   - name: destination
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: destination
+      sql: destination
     description: Airport code the leg arrives at
   - name: dep_time
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: dep_time
+      sql: dep_time
     description: Scheduled departure
   - name: arr_time
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: arr_time
+      sql: arr_time
     dimension:
       is_time: true
     description: Scheduled arrival
@@ -214,34 +154,24 @@ datasets:
         smallest_time_grain: TIME_GRAIN_DAY
   - name: distance
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: distance
+      sql: distance
     description: Great-circle distance in miles
   metrics:
   - name: flight_count
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: How many legs
   - name: total_distance
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(distance)
+      sql: SUM(distance)
     description: Miles flown
   - name: longest_leg
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: MAX(distance)
+      sql: MAX(distance)
     description: Longest single leg, in miles
   - name: mean_dep_delay
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: AVG(source.dep_delay)
+      sql: AVG(source.dep_delay)
     description: Average departure delay, in minutes
 relationships:
 - name: models

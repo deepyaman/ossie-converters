@@ -39,10 +39,10 @@ def _export(model):
     return parse(out), [str(w.message) for w in caught]
 
 
-def _field(name, sql=None, dialect="ANSI_SQL", **extra):
-    """A field (or metric) with one `nonportable_dialects` entry, as the importers in
-    this repository write it; `dialect=None` gives the portable top-level `sql`. The
-    SQL defaults to the column of the same name."""
+def _field(name, sql=None, dialect=None, **extra):
+    """A field (or metric) whose expression is the portable top-level `sql`, as this
+    converter's import writes it, or one `nonportable_dialects` entry for `dialect`.
+    The SQL defaults to the column of the same name."""
     sql = name if sql is None else sql
     expression = ({"sql": sql} if dialect is None else
                   {"nonportable_dialects": [{"dialect": dialect, "expression": sql}]})
@@ -329,17 +329,19 @@ def test_the_portable_sql_wins_over_the_nonportable_dialects():
     assert entry["metadata"]["ossie"]["expression"] == field["expression"]
 
 
-def test_a_canonical_ansi_expression_needs_no_verbatim_copy():
-    out, _ = _export(_model([_ds("m", _field("e", "LOWER(email)"))]))
-    assert out["m"]["dimensions"]["e"] == "_.email.lower()"
+def test_a_canonical_portable_expression_needs_no_verbatim_copy():
+    """A document that uses only the top-level `sql` is what import writes, so nothing
+    rides along: `id: _.id`, not `id: {expr: _.id, metadata: {ossie: ...}}`."""
+    out, _ = _export(_model([_ds("m", _field("e", "LOWER(email)"), _field("id"))]))
+    assert out["m"]["dimensions"] == {"e": "_.email.lower()", "id": "_.id"}
 
 
-def test_a_portable_sql_expression_is_kept_so_import_can_write_it_back():
-    # Import labels its SQL ANSI_SQL; the top-level `sql` is a different claim.
-    out, _ = _export(_model([_ds("m", _field("e", "LOWER(email)", dialect=None))]))
+def test_a_dialect_entry_is_kept_so_import_can_write_it_back():
+    # Import writes the portable `sql`; an ANSI_SQL entry is a different claim.
+    out, _ = _export(_model([_ds("m", _field("e", "LOWER(email)", dialect="ANSI_SQL"))]))
     assert out["m"]["dimensions"]["e"] == {
         "expr": "_.email.lower()",
-        "metadata": {"ossie": {"expression": {"sql": "LOWER(email)"}}}}
+        "metadata": {"ossie": {"expression": _ansi("LOWER(email)")}}}
 
 
 @pytest.mark.parametrize(
@@ -386,9 +388,9 @@ def test_a_dataset_scoped_metric_is_a_measure_on_its_model():
     assert out["orders"]["measures"] == {
         "revenue": "_.amount.sum()",
         "orders_placed": {"expr": "_.id.nunique()", "metadata": {"ossie": {
-            "expression": _ansi("COUNT(DISTINCT order_id)")}}},
+            "expression": {"sql": "COUNT(DISTINCT order_id)"}}}},
         "net_revenue": {"expr": "(_.amount - _.discount).sum()", "metadata": {"ossie": {
-            "expression": _ansi("SUM(net)")}}},
+            "expression": {"sql": "SUM(net)"}}}},
         "discounts": "_.discount.sum()",
         "n": "_.count()",
     }
@@ -456,7 +458,7 @@ def test_a_model_scoped_metric_over_one_dataset_is_a_measure_marked_as_such():
         metrics=[_metric("s", "SUM(b.x) / COUNT(b.y)")]))
     assert out["b"]["measures"] == {"s": {
         "expr": "_.x.sum() / _.y.count()",
-        "metadata": {"ossie": {"expression": _ansi("SUM(b.x) / COUNT(b.y)"),
+        "metadata": {"ossie": {"expression": {"sql": "SUM(b.x) / COUNT(b.y)"},
                                "scope": "model"}}}}
     assert caught == []
 
@@ -477,7 +479,8 @@ def test_a_model_scoped_metric_over_dataset_metrics_is_a_calculated_measure():
         "metadata": {"ossie": {"expression": {"sql": sql}, "scope": "model"}}}}
     assert caught == []
     # AGG means this only in the portable `sql`; no other dialect defines it.
-    out, caught = _export(_model(datasets, metrics=[_metric("aov", sql)]))
+    out, caught = _export(_model(datasets, metrics=[_metric("aov", sql,
+                                                            dialect="ANSI_SQL")]))
     assert "calculated_measures" not in out["orders"]
     assert "AGG(dataset.metric) is OSSIE_SQL_2026 syntax" in caught[0]
 
@@ -614,16 +617,19 @@ def test_hand_authored_export():
     assert_ossie_is_valid(text, "hand_authored")
     out, caught = _export(text)
     assert list(out) == ["customers", "regions", "order_items", "orders"]
-    # The fixture writes the portable top-level `sql`, which every entry carries back.
-    assert out["orders"]["dimensions"]["size_band"] == {
-        "expr": "(_.amount >= 100).ifelse('large', 'small')",
-        "metadata": {"ossie": {"expression": {
-            "sql": "CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END"}}}}
-    assert out["customers"]["dimensions"]["customer_id"]["expr"] == "_.id"
-    assert out["customers"]["dimensions"]["email"]["expr"] == "_.email.lower()"
-    assert out["customers"]["measures"]["customer_count"]["expr"] == "_.id.nunique()"
-    assert {k: v if isinstance(v, str) else v["expr"]
-            for k, v in out["orders"]["measures"].items()} == {
+    # The fixture writes the portable top-level `sql`, which is what import writes
+    # back, so an entry carries nothing but its expression unless the Ossie field has
+    # an attribute BSL has no key for.
+    assert out["orders"]["dimensions"]["size_band"] == (
+        "(_.amount >= 100).ifelse('large', 'small')")
+
+    def expr(entry):
+        return entry if isinstance(entry, str) else entry["expr"]
+
+    assert expr(out["customers"]["dimensions"]["customer_id"]) == "_.id"
+    assert expr(out["customers"]["dimensions"]["email"]) == "_.email.lower()"
+    assert expr(out["customers"]["measures"]["customer_count"]) == "_.id.nunique()"
+    assert {k: expr(v) for k, v in out["orders"]["measures"].items()} == {
         "order_count": "_.count()",
         "revenue": "_.amount.sum()",
         "net_revenue": "(_.amount - _.discount).sum()",

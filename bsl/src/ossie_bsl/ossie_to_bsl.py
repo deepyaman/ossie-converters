@@ -382,10 +382,9 @@ class _Exporter:
         if foreign:
             ossie["nonportable_extensions"] = copy.deepcopy(foreign)
         # The translation is lossy in spelling (EXTRACT vs YEAR, || vs +, quoting, a
-        # field reference replaced by its expression) and keeps one dialect, which
-        # import labels ANSI_SQL, so the original travels whenever re-translating
-        # the BSL text would not reproduce it: a top-level `sql`, another dialect,
-        # or several.
+        # field reference replaced by its expression) and import writes one portable
+        # `sql`, so the original travels whenever re-translating the BSL text would
+        # not reproduce it: a different spelling, or any dialect entry.
         if back != sql or not is_plain(expression):
             ossie["expression"] = copy.deepcopy(expression)
 
@@ -442,7 +441,7 @@ class _Exporter:
                 # exports to this metric.
                 inlined = _calculated_sql(stash["expr"], self._usable(owner, section))
                 if inlined is not None and self.scopes[owner].metric_to_ibis(
-                        inlined, DIALECT_ANSI)[0] == text:
+                        inlined, DIALECT_OSSIE_SQL)[0] == text:
                     self._emit_measure(metric, owner, text, True, section=section)
                 else:
                     waiting.append((metric, text))
@@ -544,7 +543,7 @@ class _Exporter:
                 # The text import stashed, while it still exports to this measure.
                 read = imported.metric_to_sql(original)[0]
                 if read is not None and self.scopes[owner].metric_to_ibis(
-                        read, DIALECT_ANSI)[0] == text:
+                        read, DIALECT_OSSIE_SQL)[0] == text:
                     text = original
             back = imported.metric_to_sql(text)[0]
             # A name that is also a measure of this model: BSL reads the table column,

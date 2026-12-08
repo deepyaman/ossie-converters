@@ -21,7 +21,7 @@ A BSL file is a mapping of model name -> model (plus an optional top-level
 `profile`). Each model becomes an Ossie dataset; its dimensions become fields, its
 measures and calculated measures become dataset-scoped metrics, and its joins become
 relationships. Expressions are Ibis deferred text, translated to SQL by `ibis_to_sql`
-and written as an `ANSI_SQL` entry in `nonportable_dialects`.
+and written as the expression's portable top-level `sql`.
 
 In BSL a name is a table column first, then a measure, then a dimension, while an Ossie
 field reads source columns and an Ossie metric and relationship name the dataset's

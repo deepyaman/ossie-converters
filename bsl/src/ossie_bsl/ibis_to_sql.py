@@ -19,9 +19,11 @@
 
 The reverse of `sql_to_ibis`: a BSL dimension or measure is Ibis deferred text, which
 this module parses with Python's own `ast` (as BSL's `safe_eval` does), checks against
-a closed table of methods and operators, and rebuilds as a sqlglot tree rendered as
-standard SQL, which the importer labels `ANSI_SQL`. Anything outside the table is refused with a reason; the importer then parks
-the original entry in the dataset stash so it is not lost.
+a closed table of methods and operators, and rebuilds as a sqlglot tree rendered in
+Ossie's portable expression language (core-spec/expression_language.md), which the
+importer writes as the expression's top-level `sql`. Anything outside the table is
+refused with a reason; the importer then parks the original entry in the dataset
+stash so it is not lost.
 
 Ibis is never imported. It could compile a deferred expression to SQL, but only
 against a typed table schema, which a BSL YAML file does not carry.

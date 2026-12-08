@@ -36,8 +36,6 @@ date_dim:
           dimension:
             is_time: false
           datatype: Integer
-          expression:
-            sql: d_date_sk
     d_date:
       expr: _.d_date
       description: Actual date value
@@ -50,8 +48,6 @@ date_dim:
             synonyms:
             - date
             - calendar date
-          expression:
-            sql: d_date
     d_year:
       expr: _.d_year
       description: Year
@@ -62,8 +58,6 @@ date_dim:
           ai_context:
             synonyms:
             - year
-          expression:
-            sql: d_year
     d_quarter_name:
       expr: _.d_quarter_name
       description: Quarter name (e.g., 2024Q1)
@@ -74,8 +68,6 @@ date_dim:
             synonyms:
             - quarter
             - fiscal quarter
-          expression:
-            sql: d_quarter_name
     d_moy:
       expr: _.d_moy
       description: Month of year (1-12)
@@ -85,8 +77,6 @@ date_dim:
           ai_context:
             synonyms:
             - month
-          expression:
-            sql: d_moy
 customer:
   table: customer
   database:
@@ -103,8 +93,6 @@ customer:
           dimension:
             is_time: false
           datatype: Integer
-          expression:
-            sql: c_customer_sk
     c_customer_id:
       expr: _.c_customer_id
       description: Business key for customer
@@ -117,8 +105,6 @@ customer:
             synonyms:
             - customer ID
             - customer number
-          expression:
-            sql: c_customer_id
     c_first_name:
       expr: _.c_first_name
       description: Customer first name
@@ -127,8 +113,6 @@ customer:
           dimension:
             is_time: false
           datatype: String
-          expression:
-            sql: c_first_name
     c_last_name:
       expr: _.c_last_name
       description: Customer last name
@@ -137,8 +121,6 @@ customer:
           dimension:
             is_time: false
           datatype: String
-          expression:
-            sql: c_last_name
     customer_full_name:
       expr: _.c_first_name + ' ' + _.c_last_name
       description: Customer full name (computed field)
@@ -151,8 +133,6 @@ customer:
             synonyms:
             - full name
             - customer name
-          expression:
-            sql: c_first_name || ' ' || c_last_name
     c_email_address:
       expr: _.c_email_address
       description: Customer email address
@@ -165,8 +145,6 @@ customer:
             synonyms:
             - email
             - contact
-          expression:
-            sql: c_email_address
 item:
   table: item
   database:
@@ -183,8 +161,6 @@ item:
           dimension:
             is_time: false
           datatype: Integer
-          expression:
-            sql: i_item_sk
     i_item_id:
       expr: _.i_item_id
       description: Business key for item
@@ -198,8 +174,6 @@ item:
             - item ID
             - product ID
             - SKU
-          expression:
-            sql: i_item_id
     i_item_desc:
       expr: _.i_item_desc
       description: Item description
@@ -212,8 +186,6 @@ item:
             synonyms:
             - product description
             - item name
-          expression:
-            sql: i_item_desc
     i_brand:
       expr: _.i_brand
       description: Brand name
@@ -226,8 +198,6 @@ item:
             synonyms:
             - brand
             - manufacturer
-          expression:
-            sql: i_brand
     i_category:
       expr: _.i_category
       description: Item category
@@ -240,8 +210,6 @@ item:
             synonyms:
             - product category
             - department
-          expression:
-            sql: i_category
     i_current_price:
       expr: _.i_current_price
       description: Current price of the item
@@ -254,8 +222,6 @@ item:
             synonyms:
             - price
             - list price
-          expression:
-            sql: i_current_price
 store:
   table: store
   database:
@@ -272,8 +238,6 @@ store:
           dimension:
             is_time: false
           datatype: Integer
-          expression:
-            sql: s_store_sk
     s_store_id:
       expr: _.s_store_id
       description: Business key for store
@@ -286,8 +250,6 @@ store:
             synonyms:
             - store ID
             - store number
-          expression:
-            sql: s_store_id
     s_store_name:
       expr: _.s_store_name
       description: Store name
@@ -300,8 +262,6 @@ store:
             synonyms:
             - store name
             - location name
-          expression:
-            sql: s_store_name
     s_city:
       expr: _.s_city
       description: City where store is located
@@ -314,8 +274,6 @@ store:
             synonyms:
             - city
             - location
-          expression:
-            sql: s_city
     s_state:
       expr: _.s_state
       description: State where store is located
@@ -328,8 +286,6 @@ store:
             synonyms:
             - state
             - region
-          expression:
-            sql: s_state
     s_number_employees:
       expr: _.s_number_employees
       description: Number of employees at the store
@@ -340,8 +296,6 @@ store:
             synonyms:
             - employee count
             - staff size
-          expression:
-            sql: s_number_employees
 store_sales:
   table: store_sales
   database:
@@ -361,8 +315,6 @@ store_sales:
             synonyms:
             - sale date
             - transaction date
-          expression:
-            sql: ss_sold_date_sk
     ss_item_sk:
       expr: _.ss_item_sk
       description: Foreign key to item dimension
@@ -375,8 +327,6 @@ store_sales:
             synonyms:
             - product
             - item
-          expression:
-            sql: ss_item_sk
     ss_ticket_number:
       expr: _.ss_ticket_number
       description: Ticket number identifying the sales transaction
@@ -385,8 +335,6 @@ store_sales:
           dimension:
             is_time: false
           datatype: Integer
-          expression:
-            sql: ss_ticket_number
     ss_customer_sk:
       expr: _.ss_customer_sk
       description: Foreign key to customer dimension
@@ -399,8 +347,6 @@ store_sales:
             synonyms:
             - customer
             - buyer
-          expression:
-            sql: ss_customer_sk
     ss_store_sk:
       expr: _.ss_store_sk
       description: Foreign key to store dimension
@@ -413,8 +359,6 @@ store_sales:
             synonyms:
             - store
             - location
-          expression:
-            sql: ss_store_sk
     ss_quantity:
       expr: _.ss_quantity
       description: Quantity of items sold
@@ -425,8 +369,6 @@ store_sales:
             synonyms:
             - units sold
             - quantity
-          expression:
-            sql: ss_quantity
     ss_sales_price:
       expr: _.ss_sales_price
       description: Sales price per unit
@@ -437,8 +379,6 @@ store_sales:
             synonyms:
             - unit price
             - price
-          expression:
-            sql: ss_sales_price
     ss_ext_sales_price:
       expr: _.ss_ext_sales_price
       description: Extended sales price (quantity * price)
@@ -449,8 +389,6 @@ store_sales:
             synonyms:
             - total price
             - line total
-          expression:
-            sql: ss_ext_sales_price
     ss_net_profit:
       expr: _.ss_net_profit
       description: Net profit from the sale
@@ -461,8 +399,6 @@ store_sales:
             synonyms:
             - profit
             - margin
-          expression:
-            sql: ss_net_profit
   measures:
     total_quantity:
       expr: _.ss_quantity.sum()
@@ -470,8 +406,6 @@ store_sales:
       metadata:
         ossie:
           datatype: Integer
-          expression:
-            sql: SUM(ss_quantity)
     total_sales:
       expr: _.ss_ext_sales_price.sum()
       description: Total sales revenue across all transactions

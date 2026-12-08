@@ -28,19 +28,13 @@ datasets:
   fields:
   - name: customer_id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: customer_id
+      sql: customer_id
   - name: odd name
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: '"customer name"'
+      sql: '"customer name"'
   - name: signup_month
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: DATE_TRUNC('month', signed_up_at)
+      sql: DATE_TRUNC('month', signed_up_at)
     dimension:
       is_time: true
     nonportable_extensions:
@@ -50,9 +44,7 @@ datasets:
         smallest_time_grain: month
   - name: segment
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: UPPER(segment)
+      sql: UPPER(segment)
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:
@@ -62,15 +54,11 @@ datasets:
   metrics:
   - name: 'n'
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
     description: Customers
   - name: lifetime_value
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(source.ltv)
+      sql: SUM(source.ltv)
   nonportable_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
     data:
@@ -85,19 +73,13 @@ datasets:
   fields:
   - name: order_id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: order_id
+      sql: order_id
   - name: customer_id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: customer_id
+      sql: customer_id
   - name: ordered_at
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: ordered_at
+      sql: ordered_at
     dimension:
       is_time: true
     description: When the order was placed
@@ -113,9 +95,7 @@ datasets:
         - day
   - name: status
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: status
+      sql: status
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:
@@ -123,9 +103,7 @@ datasets:
         long_form: true
   - name: big_order
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: amount > 100 AND status = 'paid'
+      sql: amount > 100 AND status = 'paid'
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:
@@ -134,9 +112,7 @@ datasets:
         expr: (_.amount>100)&(_.status=='paid')
   - name: store_key
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: store_key
+      sql: store_key
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:
@@ -145,14 +121,10 @@ datasets:
   metrics:
   - name: 'n'
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: COUNT(*)
+      sql: COUNT(*)
   - name: revenue
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(source.amount)
+      sql: SUM(source.amount)
     description: Gross revenue
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
@@ -163,14 +135,10 @@ datasets:
           unit: USD
   - name: paid_revenue
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(CASE WHEN status = 'paid' THEN source.amount ELSE 0 END)
+      sql: SUM(CASE WHEN status = 'paid' THEN source.amount ELSE 0 END)
   - name: avg_order_value
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(source.amount) / COUNT(*)
+      sql: SUM(source.amount) / COUNT(*)
     description: Revenue per order
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
@@ -200,54 +168,38 @@ datasets:
   fields:
   - name: order_id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: order_id
+      sql: order_id
   - name: sku
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: sku
+      sql: sku
   metrics:
   - name: units
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: SUM(source.quantity)
+      sql: SUM(source.quantity)
 - name: dates
   source: dim_date
   fields:
   - name: day
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: day
+      sql: day
 - name: shipments
   source: shipments
   fields:
   - name: order_id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: order_id
+      sql: order_id
   - name: shipped_at
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: shipped_at
+      sql: shipped_at
 - name: stores
   source: stores
   fields:
   - name: store_name
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: name
+      sql: name
   - name: id
     expression:
-      nonportable_dialects:
-      - dialect: ANSI_SQL
-        expression: id
+      sql: id
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:

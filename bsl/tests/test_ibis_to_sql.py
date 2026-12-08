@@ -260,3 +260,45 @@ def test_every_emitted_sql_parses():
         sql, why = _t(text)
         assert why is None
         sqlglot.parse_one(sql)
+
+
+def test_everything_import_emits_is_portable_ossie_sql():
+    """Import writes its SQL as an expression's top-level `sql`, which claims it is
+    OSSIE_SQL_2026. Two checks of that claim, over every shape in the tables above.
+
+    The spec's validator accepts each one (a scalar as a field, an aggregate as a
+    dataset-scoped metric). It checks syntax and scoping but lets an unknown function
+    name through, so every function import can emit is also looked up in the
+    expression-language document itself.
+    """
+    import re
+
+    from _ossie_gate import assert_ossie_is_valid
+    from _util import OSSIE_REPO_ROOT
+    from sqlglot import exp
+
+    from ossie_bsl.ibis_to_sql import build, column, render
+
+    fields, metrics, functions = [], [], set()
+    for text, _ in TABLE + BOOLEAN_AGGREGATES + PLUS:
+        tree, why = build(text, columns=lambda name: column(name, "source"))
+        assert why is None, text
+        functions |= set(re.findall(r"\b([A-Z_]+)\(", render(tree)))
+        # sqlglot has no aggregate class for the last two.
+        if tree.find(exp.AggFunc) or re.search(r"APPROX_COUNT_DISTINCT|VAR_POP",
+                                               render(tree)):
+            metrics.append({"name": f"m{len(metrics)}", "expression": {"sql": render(tree)}})
+        else:
+            sql, _ = translate(text)
+            fields.append({"name": f"f{len(fields)}", "expression": {"sql": sql}})
+    assert len(fields) > 60 and len(metrics) > 25
+    assert_ossie_is_valid({"version": "0.3.0.dev0", "name": "m", "datasets": [
+        {"name": "t", "source": "t", "fields": fields, "metrics": metrics}]}, "the table")
+
+    spec = (OSSIE_REPO_ROOT / "core-spec" / "expression_language.md").read_text(
+        encoding="utf-8")
+    functions -= {"IN", "AND", "OR", "NOT", "WHEN", "THEN", "ELSE", "AS"}
+    assert len(functions) > 30
+    missing = sorted(name for name in functions
+                     if f"`{name}`" not in spec and f"{name}(" not in spec)
+    assert not missing, f"not in core-spec/expression_language.md: {missing}"

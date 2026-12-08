@@ -45,9 +45,9 @@ def by_name(items):
     return {item["name"]: item for item in items or []}
 
 
-def expr_of(item, dialect="ANSI_SQL"):
-    """The expression string of an Ossie field or metric in a given dialect; None is
-    its portable top-level `sql`."""
+def expr_of(item, dialect=None):
+    """The expression string of an Ossie field or metric: its portable top-level
+    `sql`, which is what import writes, or the entry for `dialect`."""
     expression = item["expression"]
     if dialect is None:
         return expression["sql"]

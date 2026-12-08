@@ -53,12 +53,12 @@ METADATA_KEY = "ossie"
 DEFAULT_MODEL_NAME = "bsl_model"
 
 # Ossie's portable SQL expression language: the dialect of an expression's top-level
-# `sql`, which export reads first.
+# `sql`. Export reads it first. Import writes it: a BSL expression is Ibis deferred
+# text, not SQL, so what import produces is its own translation, and that is written
+# in this language (`source.column`, STARTSWITH, true division, TRIM of all
+# whitespace), not in any engine's SQL.
 DIALECT_OSSIE_SQL = "OSSIE_SQL_2026"
-# The token for standard SQL. Boring Semantic Layer expressions are Ibis deferred text,
-# not SQL, so import translates them and labels the result ANSI_SQL in
-# `nonportable_dialects`, as the other importers in this repository do (Solid, Cube,
-# Omni, Snowflake): several exporters here read only the dialect entries.
+# The token for standard SQL, which export also reads.
 DIALECT_ANSI = "ANSI_SQL"
 
 # The qualifier a dataset-scoped metric puts on a column of its dataset's `source`
@@ -331,8 +331,8 @@ def foreign_vendor_extensions(obj):
 
 
 def expression_of(sql):
-    """The Ossie expression object import writes: one ANSI_SQL dialect entry."""
-    return {"nonportable_dialects": [{"dialect": DIALECT_ANSI, "expression": sql}]}
+    """The Ossie expression object import writes: the portable top-level `sql`."""
+    return {"sql": sql}
 
 
 def pick_expression(ossie_expression):
@@ -363,15 +363,10 @@ def pick_expression(ossie_expression):
 
 
 def is_plain(ossie_expression):
-    """True when an expression is what `expression_of` writes: a single ANSI_SQL
-    entry. Any other shape (a top-level `sql`, another dialect, several dialects)
+    """True when an expression is what `expression_of` writes: the top-level `sql`
+    and nothing else. Any other shape (a dialect entry, with or without `sql`)
     carries something a BSL expression cannot, so export keeps it verbatim."""
-    if not isinstance(ossie_expression, dict) or set(ossie_expression) != {
-            "nonportable_dialects"}:
-        return False
-    entries = ossie_expression["nonportable_dialects"]
-    return (isinstance(entries, list) and len(entries) == 1
-            and isinstance(entries[0], dict) and entries[0].get("dialect") == DIALECT_ANSI)
+    return isinstance(ossie_expression, dict) and set(ossie_expression) == {"sql"}
 
 
 def _checked_expression(expr):
