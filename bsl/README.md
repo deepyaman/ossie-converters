@@ -24,11 +24,15 @@ semantic model and a [Boring Semantic Layer](https://github.com/boringdata/borin
 (BSL) YAML model file. No database connection, and no BSL or Ibis install, is required.
 
 - **Export** (`ossie-bsl export`): Apache Ossie -> BSL. Each dataset becomes a model,
-  each field a dimension, each metric a measure or calculated measure on the model it
-  reads, and each relationship a join on its `from` dataset.
-- **Import** (`ossie-bsl import`): BSL -> Apache Ossie. BSL features with no Ossie field
-  are preserved in `custom_extensions[BORING_SEMANTIC_LAYER]`, so
-  `BSL -> Apache Ossie -> BSL` reproduces the input file.
+  each field a dimension, each of the dataset's metrics a measure on that model, and
+  each relationship a join on its `from` dataset. A model-scoped metric that reads one
+  dataset becomes a measure or calculated measure on that model.
+- **Import** (`ossie-bsl import`): BSL -> Apache Ossie. A model's measures become its
+  dataset's own (dataset-scoped) metrics. BSL features with no Ossie field are preserved
+  in `nonportable_extensions[BORING_SEMANTIC_LAYER]`, so `BSL -> Apache Ossie -> BSL`
+  reproduces the input file.
+
+The converter reads and writes Apache Ossie `0.3.0.dev0`.
 
 Expressions are translated between Ossie SQL and BSL's Ibis deferred syntax (`_.amount.sum()`)
 by a closed table of constructs (see [Expressions](#expressions)). Anything outside the
@@ -80,19 +84,40 @@ measure; dropped`).
 | `name` | file name | A BSL file has no model name. Import takes `--name`; export does not write one. |
 | `dataset` | model | Model order follows the joins: BSL builds joins in file order, so a join target is written before the model that joins it. |
 | `dataset.source` | `database` + `table` | `a.b.c` <-> `database: [a, b]`, `table: c`; `a.b` <-> `database: a`, `table: b`. A source that cannot be split back the same way keeps `database`/`table` in the stash. |
-| `dataset.primary_key` (one column) | `is_entity: true` on that column's dimension | Import derives the key only when it is unambiguous (see [Notes](#notes-and-limitations)). |
+| `dataset.primary_key` (one field) | `is_entity: true` on that field's dimension | Import derives the key only when it is unambiguous (see [Notes](#notes-and-limitations)). |
 | `field` | dimension | `expr`, `description`. |
 | `field.dimension.is_time` | `is_time_dimension` | Export uses the effective value: an unset `is_time` on a `Date`/`Time`/`DateTime`/`DateTimeTz` field counts as true, as the spec says. |
-| `field.label`, `datatype`, `ai_context`, `dimension`, `custom_extensions`; metric `datatype`, `ai_context`, `custom_extensions` | `metadata.ossie` on the dimension or measure | Kept under BSL's free-form `metadata`, so BSL loads them and ignores them. |
-| `metric` over one dataset | `measures` on that model | `SUM(orders.amount)` <-> `_.amount.sum()`. |
-| `metric` over other metrics | `calculated_measures` | `revenue / order_count` <-> `_.revenue / _.order_count`. |
-| `relationship` (`from` -> `to`) | `joins.<to>` on the `from` model, `type: one` | `from_columns`/`to_columns` <-> `left_on`/`right_on`. The join is named after the target model unless the stash says otherwise. |
-| — | `joins` with `type: many` | Import reverses it into an Ossie relationship from the many side and stashes the original direction; export replays it. |
+| `field.label`, `display_name`, `datatype`, `ai_context`, `dimension`, `extended_metadata`, `nonportable_extensions`; metric `display_name`, `datatype`, `ai_context`, `extended_metadata`, `nonportable_extensions` | `metadata.ossie` on the dimension or measure | Kept under BSL's free-form `metadata`, so BSL loads them and ignores them. BSL has no display name, visibility, grouping or default aggregation of its own, so none of these is mapped to a BSL key. |
+| dataset `metrics[]` | `measures` on that model | `SUM(amount)` <-> `_.amount.sum()`. Measure names are per model and dataset-scoped metric names are per dataset, so two models can each have a measure `n`. See [Fields and columns](#fields-and-columns). |
+| — | `calculated_measures` | Imported as a dataset-scoped metric with the measures it names inlined: `_.revenue / _.n` becomes `SUM(amount) / COUNT(*)`. An Ossie metric cannot refer to another metric of its dataset. The BSL text is stashed and written back on export while it still gives the metric's SQL. |
+| model `metrics[]` over one dataset | `measures` on that model, `metadata.ossie.scope: model` | `SUM(orders.amount)` -> `_.amount.sum()`. The marker and the original expression let import put the metric back at the model root. |
+| model `metrics[]` that only evaluate `AGG(dataset.metric)` | `calculated_measures` on that model, `metadata.ossie.scope: model` | `AGG(orders.revenue) / AGG(orders.n)` -> `_.revenue / _.n`. Only in the portable `sql`: no other dialect defines `AGG`. |
+| `relationship` (`from` -> `to`) | `joins.<to>` on the `from` model | `from_columns`/`to_columns` <-> `left_on`/`right_on`. The join is named after the target model unless the stash says otherwise. |
+| `relationship.cardinality` | join `type` | `ManyToOne` (or absent) <-> `one`; `OneToMany` <-> `many`. `OneToOne` is written as `one` with a warning, and reads back as `ManyToOne`. See [Notes](#notes-and-limitations). |
 | `description` (dataset, field, metric) | `description` | |
 
-Measure names in BSL are per model; Ossie metric names are global. A measure name used
-by more than one model is imported as `<model>__<name>` and exported back under its
-original name.
+### Fields and columns
+
+The two formats disagree about what a name means outside a dimension:
+
+- A BSL measure and a BSL join key read the **columns of the model's table**. BSL
+  does not resolve a dimension name there (checked against BSL 0.3.19).
+- An Ossie metric, key and relationship name the dataset's declared **fields**. A
+  dataset-scoped metric reaches a column that is not a field as `source.column`.
+
+So on **import**, a column in a measure is written as the unqualified field name when
+the model has a dimension of that name that is exactly that column, where both readings
+agree, and as `source.column` otherwise: with dimensions `amount: _.amount` and
+`net: _.amount - _.discount`, `_.amount.sum()` is `SUM(amount)` and `_.discount.sum()`
+is `SUM(source.discount)`. A join key becomes the field that passes the column through
+(the one of the same name, else the first declared). When no dimension does, the column
+is declared as a field of its own, marked `column_only` in the stash so that export
+does not write it back as a dimension.
+
+On **export**, each field a metric names is replaced by that field's expression, so
+`SUM(net)` becomes `(_.amount - _.discount).sum()`, and `source.column` becomes the
+column. A relationship's field must be a plain column, because `left_on`/`right_on`
+name one; a relationship on a computed field is dropped with a warning.
 
 ## Expressions
 
@@ -131,18 +156,31 @@ constants, expressions that read no column, and on import `_.all(...)`, lambdas,
 Where the two sides differ in meaning, the translation follows BSL, because the BSL
 side is what runs:
 
-- **Division:** Ibis `/` always returns a float. SQL `/` on two integers truncates on
-  some engines.
+- **Division:** Ibis `/` always returns a float, which is what `OSSIE_SQL_2026` defines
+  `/` to be (true division). SQL `/` on two integers truncates on some engines, so an
+  `ANSI_SQL` or warehouse expression can mean something else there.
 - **TRIM:** Ibis `.strip()` removes all leading and trailing whitespace, which is what
   the Ossie spec defines `TRIM` to do. Some engines remove only spaces.
 - **APPROX_COUNT_DISTINCT:** on backends without an approximate count (Postgres),
   Ibis computes an exact count.
 
 When re-translating an exported expression would not reproduce the original Ossie text
-(`EXTRACT(YEAR FROM x)` comes back as `YEAR(x)`), or the expression has a dialect other
-than `ANSI_SQL` or more than one dialect, the original is kept verbatim in
-`metadata.ossie.expression` and restored on import, unless the BSL `expr` has since been
-edited.
+(`EXTRACT(YEAR FROM x)` comes back as `YEAR(x)`, a field reference comes back as the
+field's expression), or the expression is anything but a single `ANSI_SQL` entry, the
+original is kept verbatim in `metadata.ossie.expression` and restored on import, unless
+the BSL `expr` has since been edited.
+
+### Dialects
+
+Export reads the top-level `sql` (`OSSIE_SQL_2026`) when an expression has one, then
+the `nonportable_dialects`: `OSSIE_SQL_2026`, `ANSI_SQL`, and the first of `SNOWFLAKE`,
+`DATABRICKS` or `BIGQUERY`. Any other dialect is opaque and the field or metric is
+dropped with a warning.
+
+Import writes one `ANSI_SQL` entry in `nonportable_dialects`, as the Solid, Cube, Omni
+and Snowflake importers in this repository do, because several exporters here read only
+the dialect entries. An expression that arrived as a top-level `sql` therefore travels
+through BSL in `metadata.ossie.expression` and comes back as it was.
 
 ### Design rule: expressions are translated by table, not compiled
 
@@ -151,8 +189,8 @@ The converter does not, for four reasons:
 
 - **No column types.** Ibis needs a typed schema to compile anything, and a BSL file
   does not carry one; the types come from the live tables the `profile` points at.
-- **No ANSI target.** Ibis compiles to a specific engine's SQL, and to whole `SELECT`
-  statements, not to a portable expression.
+- **No portable target.** Ibis compiles to a specific engine's SQL, and to whole
+  `SELECT` statements, not to a portable expression.
 - **No reverse path.** Nothing in Ibis renders SQL as deferred text, so export would
   need a table anyway.
 - **No runtime dependency.** `ibis-framework` would be far heavier than anything
@@ -168,23 +206,28 @@ produced (see [Development](#development)). That comparison found two mistransla
 during development, both fixed: `_.x == None` had become `x = NULL`, and
 `.round(digits=2)` was accepted although Ibis takes the digits only positionally.
 
-## Custom extensions
+## Non-portable extensions
 
-Everything BSL has and Ossie does not is stashed in a `custom_extensions` entry with
-`vendor_name: BORING_SEMANTIC_LAYER` and a JSON `data` string, on the element it
-belongs to:
+Everything BSL has and Ossie does not is stashed in a `nonportable_extensions` entry
+with `vendor_name: BORING_SEMANTIC_LAYER` and a structured `data` object, on the element
+it belongs to:
 
 | Element | Stashed keys |
 |---|---|
 | model (document root) | `profile` (a file-level profile) |
 | dataset | `profile`, `filter`, `database`/`table` (when the source cannot be split back), `extra_dimensions`, `extra_measures`, `extra_calculated_measures`, `extra_joins` (entries that did not translate, verbatim) |
-| field | `is_entity`, `is_event_timestamp`, `is_time_dimension: false`, `smallest_time_grain`, `derived_dimensions`, `metadata` (keys other than `ossie`), `expr` (when not written in the canonical form), `long_form` (written as a mapping with only `expr`) |
-| metric | `model`, `measure_name` (when renamed), `calculated`, and `expr`, `long_form`, `metadata` as for a field |
-| relationship | `alias`, `type` (`many`, or `null` when absent), `declared_on`, `how` |
+| field | `is_entity`, `is_event_timestamp`, `is_time_dimension: false`, `smallest_time_grain`, `derived_dimensions`, `metadata` (keys other than `ossie`), `expr` (when not written in the canonical form), `long_form` (written as a mapping with only `expr`), `column_only` (a join key that is not a dimension) |
+| metric | `calculated` (it was a calculated measure), and `expr`, `long_form`, `metadata` as for a field |
+| relationship | `alias`, `type: null` (the join had no `type`), `how` |
+
+`data` also carries `_v`, the stash layout version. Values must be JSON, so a date or a
+non-finite float in BSL `metadata` is stored as a string.
 
 In the other direction, Ossie-only attributes ride in `metadata.ossie` on the BSL
-dimension or measure. Custom extensions for other vendors are dropped with a warning on
-export.
+dimension or measure: `label`, `display_name`, `datatype`, `ai_context`, `dimension`,
+`extended_metadata`, `nonportable_extensions`, `expression` and, on a measure,
+`scope`. Extensions for other vendors on a model, dataset or relationship are dropped
+with a warning on export.
 
 ## Requirements
 
@@ -196,40 +239,61 @@ invalid) when an input breaks one of these:
   `dimensions`/`measures`/`calculated_measures`/`joins` section that is not a mapping;
   a dimension or measure is neither a string nor a mapping with `expr`; or the file
   defines no models;
-- export: the `version` is not `0.2.0.dev0`, the document uses a legacy
+- export: the `version` is not `0.3.0.dev0`, the document uses a legacy
   `semantic_model` wrapper or root `dialects`/`vendors`, or has no string `name`;
 - export: there are no datasets, two datasets share a name, or a dataset is named
   `profile` (BSL's top-level profile key);
 - export: a dataset `source` is a query (a BSL model reads one table) or not a dotted
   table name;
-- export: a relationship names an unknown dataset, or the relationships form a cycle
-  (BSL resolves joins in file order and cannot express one);
-- a `BORING_SEMANTIC_LAYER` custom extension's `data` is not a JSON object.
+- export: a relationship names an unknown dataset, a field its dataset does not
+  declare, or an unknown `cardinality`, or the relationships form a cycle (BSL resolves
+  joins in file order and cannot express one);
+- a `BORING_SEMANTIC_LAYER` extension's `data` is not an object.
 
 ## Notes and limitations
 
 - **Cross-dataset metrics are dropped on export.** A metric such as
-  `SUM(orders.amount) / COUNT(customers.id)` would need a calculated measure on
-  `orders` that reads a measure of the joined `customers` model. BSL 0.3.18 rejects
-  every spelling of that (`_.customers.n`, `_["customers.n"]`, with or without an
-  `orders.` prefix) with a `DefinitionError`, even though querying the two measures side
-  by side returns fan-out-correct numbers. `test_a_calculated_measure_cannot_reach_a_joined_model`
+  `SUM(orders.amount) / COUNT(DISTINCT customers.id)`, or
+  `AGG(orders.revenue) / AGG(customers.n)`, would need a calculated measure on `orders`
+  that reads a measure of the joined `customers` model. BSL 0.3.19 rejects every
+  spelling of that (`_.customers.n`, `_["customers.n"]`, with or without an `orders.`
+  prefix) with a `DefinitionError`, even though querying the two measures side by side
+  returns fan-out-correct numbers. `test_a_calculated_measure_cannot_reach_a_joined_model`
   pins this behaviour, so it fails when a BSL release adds support
   ([boring-semantic-layer#309](https://github.com/boringdata/boring-semantic-layer/pull/309))
   and the converter can then decompose such metrics.
+- **Metrics BSL cannot hold.** A measure reads a plain table, so a metric that calls
+  `AGG(source.measure)` is dropped with a warning, as is a model-scoped metric that
+  mixes `AGG(dataset.metric)` with fields or other aggregates. A metric whose name is
+  already used on its model (a model-scoped metric named like one of the dataset's own
+  metrics or fields) is dropped with a warning.
+- **A measure named like a dimension is parked.** A dataset's fields and metrics share
+  one namespace in Ossie, so import keeps such a measure in the stash with a warning,
+  along with any calculated measure that names it. A model whose dimension is named
+  `source` hides the `source.column` form, so a measure there that reads a column no
+  dimension passes through is parked too.
+- **Calculated measures are inlined.** After an import, a calculated measure is an
+  ordinary Ossie metric over the dataset's fields and columns. Editing that metric, or
+  one of the measures it named, makes export write it as a measure rather than a
+  calculated measure, because the stashed BSL text no longer describes it.
 - **No model-level slot.** A BSL file has no model name, description or AI context, so
   export drops the model's `description` and `ai_context` with a warning. The name is
   not warned about, since every import supplies one.
-- **Keys.** BSL marks one entity column per model, so a composite `primary_key` and all
+- **Keys.** BSL marks entity dimensions, not keys, so a composite `primary_key` and all
   `unique_keys` are dropped with a warning. Import derives `primary_key` only from a
-  single `is_entity` dimension that reads a column no other dimension reads, and only
-  when every join into the model uses that column; otherwise Ossie's validator would
-  flag the relationship.
-- **Joins.** BSL supports only left joins (`how` other than `left` is rejected by BSL
-  itself) and `cross` joins have no Ossie form, so both are kept in the stash on import.
-  Multi-column and self relationships have no BSL join and are dropped with a warning.
-  A relationship's `ai_context` is dropped. A relationship whose name is not the one
-  import would give it back (`<from>_to_<to>`, or the join alias) is warned about.
+  model's single `is_entity` dimension, and only when every join that treats the model
+  as its "one" side uses that dimension; otherwise Ossie's validator would report that
+  the relationship does not cover the key, and the flag stays in the stash.
+- **Joins and cardinality.** `type: one` says each row of the declaring model matches at
+  most one row of the joined model, which is `ManyToOne`, the Ossie default, so import
+  leaves `cardinality` unwritten. `type: many` is `OneToMany`. BSL has no one-to-one
+  join type, so `OneToOne` is exported as `one` with a warning. BSL supports only left
+  joins (`how` other than `left` is rejected by BSL itself) and `cross` joins have no
+  Ossie form, so both are kept in the stash on import. Multi-column and self
+  relationships, and relationships on a computed field, have no BSL join and are dropped
+  with a warning. A relationship's `ai_context` is dropped. A relationship whose name is
+  not the one import would give it back (`<from>_to_<to>`, or the join alias) is warned
+  about.
 - **Window metrics**, such as TPC-DS's `cumulative_sales`, have no BSL measure and are
   dropped with a warning.
 - Exporting the TPC-DS example model emits 25 warnings, every one of them from the
@@ -244,12 +308,14 @@ uv run pytest
 ```
 
 The tests need the `ossie` submodule: every Ossie document the suite produces is checked
-against the core-spec JSON schema and run through the spec's own `validate.py`, with
-warnings treated as failures. Without the submodule the run stops with a usage error
+against the core-spec JSON schema and run through everything the spec's own
+`validate.py` runs on a file (references, key coverage, metric and field scoping, SQL),
+with warnings treated as failures. Without the submodule the run stops with a usage error
 rather than skipping.
 
-The suite has table-driven tests for both translators and a seeded check that they
-agree, golden import and export fixtures, round trips from both ends (`BSL -> Ossie ->
+The suite has table-driven tests for both translators and for the field and column
+resolution between them, a seeded check that they agree, golden import and export
+fixtures, round trips from both ends (`BSL -> Ossie ->
 BSL` must reproduce the file), a seeded generator plus Hypothesis properties for both
 directions, and CLI tests.
 
