@@ -142,13 +142,14 @@ class DatasetScope:
             if not isinstance(fname, str):
                 continue
             self.trees[fname] = self._parse(field.get("expression"))
-            # Unquoted names resolve case-insensitively; two fields that differ only
-            # in case are ambiguous, so neither is found that way.
-            folded = fname.casefold()
+            # A reference is compared with a declared name in normalized form: a
+            # regular identifier upper-cased, anything else as written. Two fields
+            # with one normalized form are ambiguous, so neither is found that way.
+            folded = ibis_to_sql.declared_name(fname)
             self._folded[folded] = None if folded in self._folded else fname
         # `source` is not reserved: a field of that name takes the qualifier, and the
         # dataset's metrics can then not name a source column (Metric Scoping, rule 3).
-        self.source_shadowed = SOURCE_QUALIFIER in self._folded
+        self.source_shadowed = SOURCE_QUALIFIER.upper() in self._folded
 
     def _parse(self, expression):
         sql, dialect = pick_expression(expression)
@@ -164,13 +165,18 @@ class DatasetScope:
 
     # -- fields and columns --------------------------------------------------
     def field(self, identifier):
-        """The declared field an identifier names, or None."""
+        """The declared field an identifier names, or None.
+
+        By the spec's rule first: an unquoted identifier is upper-cased and a quoted
+        one taken as written, then matched against the normalized declared names (so
+        `"ON"` is the field `on`). A reference spelled exactly like a declared name
+        is also accepted, quoted or not, as other tools write it.
+        """
         name = identifier.name
-        if name in self.trees:
-            return name
-        if identifier.args.get("quoted"):
-            return None
-        return self._folded.get(name.casefold())
+        found = self._folded.get(name if identifier.args.get("quoted") else name.upper())
+        if found is not None:
+            return found
+        return name if name in self.trees else None
 
     def column_of(self, field_name):
         """The source column a field passes through, or None for a computed field."""
@@ -283,9 +289,10 @@ class DatasetScope:
         if name in self.trees and not known:
             # The field's expression says whether it is, say, a condition, which
             # decides how an aggregate over it is written.
-            return ibis_to_sql.column(name, kind=ibis_to_sql.kind_of(self.trees[name]))
+            return ibis_to_sql.field_reference(
+                name, kind=ibis_to_sql.kind_of(self.trees[name]))
         if self.passes_through(name):
-            return ibis_to_sql.column(name)
+            return ibis_to_sql.field_reference(name)
         if self.source_shadowed:
             raise ibis_to_sql.Untranslatable(
                 f"column `{name}` is not a dimension, and a dimension named "

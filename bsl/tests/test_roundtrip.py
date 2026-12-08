@@ -130,3 +130,55 @@ def test_property_bsl_to_ossie_to_bsl_seeded(seed):
 @pytest.mark.parametrize("seed", range(250))
 def test_property_ossie_to_bsl_to_ossie_seeded(seed):
     assert_ossie_roundtrip(build_ossie(RandomRnd(seed)))
+
+
+HOSTILE_NAMES = """
+"Sales 2024":
+  table: "Fact Sales"
+  database: [Prod, "My Schema"]
+  dimensions:
+    "Region Name": _["Region Name"]
+    "prix €": _["prix €"].round(2)
+    'on': _["on"]
+    "a.b": _["a.b"]
+    'say "hi"': _['say "hi"'].upper()
+    select: _["select"]
+    UPPER: _.UPPER
+    count: _["count"]
+    _hidden: _["_hidden"]
+  measures:
+    "Total €": _["prix €"].sum()
+    'no': _["on"].nunique()
+    "by.dot": _["a.b"].max()
+    Mixed_Case: _.UPPER.sum() / _.count()
+  joins:
+    "dim one":
+      model: "Dim-1"
+      type: one
+      left_on: "Region Name"
+      right_on: "Région"
+"Dim-1":
+  table: dim
+  dimensions:
+    "Région": _["Région"]
+"""
+
+
+def test_names_with_spaces_case_unicode_quotes_and_dots_round_trip():
+    """The generators draw names from `[a-z0-9_]`. These are the others: every name is
+    one a SQL identifier or a YAML scalar has to quote, and none may be lost, renamed
+    or re-cased on the way through Ossie and back."""
+    text = _quiet(convert_bsl_to_ossie, HOSTILE_NAMES, model_name="hostile")
+    assert_ossie_is_valid(text, "hostile names")
+    model = parse(text)
+    sales = model["datasets"][0]
+    assert sales["name"] == "Sales 2024"
+    assert sales["source"] == 'Prod."My Schema"."Fact Sales"'
+    assert [f["name"] for f in sales["fields"]] == [
+        "Region Name", "prix €", "on", "a.b", 'say "hi"', "select", "UPPER", "count",
+        "_hidden"]
+    assert [m["name"] for m in sales["metrics"]] == ["Total €", "no", "by.dot",
+                                                    "Mixed_Case"]
+    assert model["relationships"][0]["from_columns"] == ["Region Name"]
+    assert model["relationships"][0]["to_columns"] == ["Région"]
+    assert parse(_quiet(convert_ossie_to_bsl, text)) == parse(HOSTILE_NAMES)

@@ -398,6 +398,13 @@ outside the table: parked on import, dropped with a warning on export.
 - **No model-level slot.** A BSL file has no model name, description or AI context, so
   export drops the model's `description` and `ai_context` with a warning. The name is
   not warned about, since every import supplies one.
+- **Names and case.** BSL names are exact strings. Ossie compares a regular identifier
+  without regard to case and a quoted one exactly, so a metric refers to a field named
+  `on`, which has to be quoted in SQL, as `"ON"`; import writes that, and export reads
+  it back. Two dimensions of one model whose names differ
+  only in case (`Amount`, `amount`) are distinct in BSL and one identifier in Ossie:
+  they are imported as two fields, and a metric that names either unquoted is
+  ambiguous to an Ossie consumer.
 - **Source quoting.** A BSL model has no slot for how a name was quoted. Exporting
   `"DB"."Orders"` writes `database: DB`, `table: Orders`, which BSL reads as exactly
   those names; import then writes `DB.Orders`. Export warns whenever the source would

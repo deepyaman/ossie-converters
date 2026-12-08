@@ -191,12 +191,38 @@ def identifier(name):
     return exp.Identifier(this=name, quoted=_needs_quotes(name))
 
 
-def column(name, qualifier=None, kind=None):
-    """A column reference, quoted only where it must be. `kind` is `kind_of` the
-    expression behind the name, when the caller knows it (a metric naming a computed
-    field)."""
-    node = exp.Column(this=identifier(name),
+def column(name, qualifier=None):
+    """A reference to a source column, quoted only where it must be."""
+    return exp.Column(this=identifier(name),
                       table=identifier(qualifier) if qualifier else None)
+
+
+@functools.lru_cache(maxsize=4096)
+def declared_name(name):
+    """The form a declared name is compared in (core-spec, expression_language.md,
+    "normalized identifier"): a regular identifier, one that can be written without
+    quotes after a dot, is upper-cased; any other name is kept as written."""
+    try:
+        tree = sqlglot.parse_one(f"x.{name}", into=exp.Condition)
+    except (ParseError, TokenError, RecursionError):
+        return name
+    parts = tree.parts if isinstance(tree, exp.Column) else []
+    regular = (len(parts) == 2 and isinstance(parts[1], exp.Identifier)
+               and not parts[1].quoted and parts[1].name == name)
+    return name.upper() if regular else name
+
+
+def field_reference(name, kind=None):
+    """A metric's reference to the declared field `name`.
+
+    Unquoted where that reads back as the name. A quoted identifier is compared
+    exactly, while a field whose name is a regular identifier is known by its
+    upper-cased form, so a field called `on`, which has to be quoted here, is
+    written `"ON"`. `kind` is `kind_of` the field's expression.
+    """
+    quoted = _needs_quotes(name)
+    node = exp.Column(this=exp.Identifier(
+        this=declared_name(name) if quoted else name, quoted=quoted))
     if kind is not None:
         node.meta[_KIND] = kind
     return node

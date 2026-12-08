@@ -205,3 +205,23 @@ def test_fields_and_the_columns_they_pass_through():
     assert scope.field_for("amount") == "amount"
     assert scope.field_for("id") == "order_id"
     assert scope.field_for("discount") is None
+
+
+def test_a_field_named_like_a_keyword_is_referenced_in_its_normalized_form():
+    """A field's name is compared as a normalized identifier: upper-cased when it is a
+    regular identifier, as `on` is, although it cannot open an expression unquoted. A quoted identifier is compared exactly, so the reference
+    import writes is `"ON"`, and export reads it back as the field."""
+    scope = _scope(_field("on", '"on"'), _field("select", '"select"'),
+                   _field("Region Name", '"Region Name"'), _field("amount", "amount"))
+    for ibis, sql, exported in [
+            ('_["on"].max()', 'MAX("ON")', "_.on.max()"),
+            # `x.select` does not parse, so `select` is not a regular identifier.
+            ('_["select"].max()', 'MAX("select")', '_["select"].max()'),
+            ('_["Region Name"].max()', 'MAX("Region Name")', '_["Region Name"].max()'),
+            ("_.amount.max()", "MAX(amount)", "_.amount.max()")]:
+        assert scope.metric_to_sql(ibis) == (sql, None)
+        assert scope.metric_to_ibis(sql, "OSSIE_SQL_2026") == (exported, None)
+    # A reference spelled exactly like the declared name is still understood.
+    assert scope.metric_to_ibis('MAX("on")', "OSSIE_SQL_2026") == ("_.on.max()", None)
+    assert scope.metric_to_ibis('MAX("AMOUNT")', "OSSIE_SQL_2026") == (
+        "_.amount.max()", None)
