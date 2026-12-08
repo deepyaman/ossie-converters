@@ -34,7 +34,7 @@ from _roundtrip_helpers import (
     by_name_model,
     strip_bsl,
 )
-from _util import TPCDS, load_fixture, parse
+from _util import LIVE_TPCDS, TPCDS, load_fixture, parse
 
 from ossie_bsl import convert_bsl_to_ossie, convert_ossie_to_bsl
 
@@ -97,6 +97,18 @@ def test_tpcds_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
     # A second cycle changes nothing.
     assert parse(_quiet(convert_ossie_to_bsl, convert_bsl_to_ossie(
         bsl, model_name=original["name"]))) == parse(bsl)
+
+
+def test_the_live_spec_example_still_converts():
+    """The example in the submodule, whatever it says today: it exports, what comes
+    back is valid Ossie, and a second cycle changes nothing. What exactly is exported
+    and warned about is pinned on the fixture copy."""
+    text = LIVE_TPCDS.read_text(encoding="utf-8")
+    bsl, back = _ossie_trip(text, parse(text)["name"])
+    assert {ds["name"] for ds in back["datasets"]} == {
+        ds["name"] for ds in parse(text)["datasets"]}
+    assert parse(_quiet(convert_ossie_to_bsl, convert_bsl_to_ossie(
+        bsl, model_name="m"))) == parse(bsl)
 
 
 def test_hand_authored_ossie_to_bsl_to_ossie_loses_only_what_is_documented():

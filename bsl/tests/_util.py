@@ -24,7 +24,11 @@ from ossie_bsl._common import VENDOR, load_yaml  # src is on sys.path via confte
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
 # tests/ -> bsl -> <repo root>; the apache/ossie checkout (the `ossie` git submodule)
 OSSIE_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2] / "ossie"
-TPCDS = OSSIE_REPO_ROOT / "examples" / "tpcds_semantic_model.yaml"
+# The spec's TPC-DS example: a copy taken at a known spec commit, for the tests that
+# pin exact output, and the live one in the submodule, which is only checked loosely
+# so that an upstream edit to the example cannot fail this converter's CI.
+TPCDS = FIXTURES / "spec_tpcds_semantic_model.yaml"
+LIVE_TPCDS = OSSIE_REPO_ROOT / "examples" / "tpcds_semantic_model.yaml"
 
 
 def load_fixture(name):

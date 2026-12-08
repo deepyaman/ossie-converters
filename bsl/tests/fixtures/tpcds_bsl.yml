@@ -15,10 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# Expected Boring Semantic Layer export of the TPC-DS example in the ossie submodule
-# (ossie/examples/tpcds_semantic_model.yaml; the input is read from there, never
-# copied). Regenerate when the submodule pin moves:
-#   uv run ossie-bsl export -i ../ossie/examples/tpcds_semantic_model.yaml \
+# Expected Boring Semantic Layer export of spec_tpcds_semantic_model.yaml, the copy of
+# the spec's TPC-DS example in this directory. Regenerate when that copy is refreshed:
+#   uv run ossie-bsl export -i tests/fixtures/spec_tpcds_semantic_model.yaml \
 #     -o tests/fixtures/tpcds_bsl.yml   (then restore this header)
 
 date_dim:

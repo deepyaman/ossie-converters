@@ -446,11 +446,18 @@ comparison applies named normalisation rules for spellings that differ but mean 
 same (`EXTRACT(YEAR FROM x)` vs `YEAR(x)`); each rule must fire at least once, so an
 unneeded rule fails the run.
 
-`tests/fixtures/tpcds_bsl.yml` is the export of the submodule's
-`examples/tpcds_semantic_model.yaml`. Regenerate it when the submodule pin moves:
+The TPC-DS golden test and its exact warning count read
+`tests/fixtures/spec_tpcds_semantic_model.yaml`, a copy of the spec's
+`examples/tpcds_semantic_model.yaml` that records the spec commit it was taken from, so
+a change to the example upstream cannot fail this converter's CI when the submodule is
+bumped. The live example is still exported, re-imported and validated, without pinning
+what comes out. `tests/fixtures/tpcds_bsl.yml` is the export of the copy; to refresh
+both when the example changes:
 
 ```bash
-uv run ossie-bsl export -i ../ossie/examples/tpcds_semantic_model.yaml -o tests/fixtures/tpcds_bsl.yml
+cp ../ossie/examples/tpcds_semantic_model.yaml tests/fixtures/spec_tpcds_semantic_model.yaml
+uv run ossie-bsl export -i tests/fixtures/spec_tpcds_semantic_model.yaml -o tests/fixtures/tpcds_bsl.yml
 ```
 
-and restore the ASF header and the note at the top of the file.
+and restore the ASF header and the note at the top of each file (the note in the copy
+names the spec commit).
