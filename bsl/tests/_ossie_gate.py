@@ -59,7 +59,7 @@ _SCHEMA = None
 def _validator():
     global _MODULE, _SCHEMA
     if _MODULE is None:
-        _SCHEMA = json.loads(_SCHEMA_PATH.read_text())
+        _SCHEMA = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
         _MODULE = _load_validator()
     return _MODULE, _SCHEMA
 

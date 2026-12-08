@@ -62,8 +62,9 @@ ossie-bsl import -i models.yml -o model.yaml [--name my_model]  # BSL -> Apache 
 
 With no `-o`, output goes to stdout. Each loss is one `Warning: [element] ...` line on
 stderr. `--name` sets the Ossie
-model name; it defaults to the input file name without its extension. Errors print
-`Error: ...` and exit with status 1.
+model name; it defaults to the input file name without its extension. Files are read and
+written as UTF-8 whatever the locale. Errors (a missing or unwritable file, input that is
+not UTF-8, a `ConversionError`) print `Error: ...` and exit with status 1.
 
 ### Python API
 

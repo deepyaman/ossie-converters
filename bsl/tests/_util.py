@@ -28,7 +28,7 @@ TPCDS = OSSIE_REPO_ROOT / "examples" / "tpcds_semantic_model.yaml"
 
 
 def load_fixture(name):
-    with open(FIXTURES / name) as fh:
+    with open(FIXTURES / name, encoding="utf-8") as fh:
         return fh.read()
 
 

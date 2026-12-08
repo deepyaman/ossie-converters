@@ -255,7 +255,7 @@ def test_features_export_loads_and_runs_in_bsl():
 
 
 def test_tpcds_export_loads_and_runs_in_bsl():
-    _query_every_model(_export(TPCDS.read_text()), TPCDS_TYPES)
+    _query_every_model(_export(TPCDS.read_text(encoding="utf-8")), TPCDS_TYPES)
 
 
 def test_hand_authored_export_loads_and_runs_in_bsl():
@@ -480,7 +480,7 @@ def _fixture_expressions():
     """(label, Ibis text, column types) for every translated dimension and measure."""
     exports = [("flights", load_fixture("flights_ossie.yaml"), FLIGHTS_TYPES),
                ("features", load_fixture("features_ossie.yaml"), FEATURES_TYPES),
-               ("tpcds", TPCDS.read_text(), TPCDS_TYPES),
+               ("tpcds", TPCDS.read_text(encoding="utf-8"), TPCDS_TYPES),
                ("hand_authored", load_fixture("hand_authored_ossie.yaml"),
                 HAND_AUTHORED_TYPES)]
     for label, text, types in exports:

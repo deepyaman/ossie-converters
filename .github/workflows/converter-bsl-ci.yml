@@ -24,12 +24,14 @@ on:
     branches: [ "main" ]
     paths:
       - 'bsl/**'
+      - 'test_support/**'
       - 'ossie'
       - '.github/workflows/converter-bsl-ci.yml'
   pull_request:
     branches: [ "main" ]
     paths:
       - 'bsl/**'
+      - 'test_support/**'
       - 'ossie'
       - '.github/workflows/converter-bsl-ci.yml'
 

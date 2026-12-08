@@ -85,12 +85,12 @@ def _rel(name, src, dst, fc, tc, **extra):
 # -- goldens -------------------------------------------------------------------
 
 def test_golden_tpcds_export():
-    out, _ = _export(TPCDS.read_text())
+    out, _ = _export(TPCDS.read_text(encoding="utf-8"))
     assert out == parse(load_fixture("tpcds_bsl.yml"))
 
 
 def test_tpcds_export_warns_exactly_for_what_bsl_cannot_hold():
-    _, caught = _export(TPCDS.read_text())
+    _, caught = _export(TPCDS.read_text(encoding="utf-8"))
     scopes = [m.split("] ")[0] + "]" for m in caught]
     assert sorted(m for m in caught if "metric" in m.split("]")[0]) == sorted([
         "[metric 'customer_lifetime_value'] reads several datasets "

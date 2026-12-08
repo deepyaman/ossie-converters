@@ -86,8 +86,8 @@ def _ossie_trip(text, name):
 
 
 def test_tpcds_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
-    original = parse(TPCDS.read_text())
-    bsl, back = _ossie_trip(TPCDS.read_text(), original["name"])
+    original = parse(TPCDS.read_text(encoding="utf-8"))
+    bsl, back = _ossie_trip(TPCDS.read_text(encoding="utf-8"), original["name"])
     expected = strip_dropped(
         original,
         metrics={"customer_lifetime_value", "store_productivity", "cumulative_sales",

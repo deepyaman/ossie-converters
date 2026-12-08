@@ -65,7 +65,9 @@ def _show_warning(message, category, filename, lineno, file=None, line=None):
 def main(argv=None):
     args = _build_parser().parse_args(argv)
     try:
-        with open(args.input) as fh:
+        # Model files are UTF-8 whatever the locale says. (The YAML reader skips a
+        # leading byte order mark.)
+        with open(args.input, encoding="utf-8") as fh:
             text = fh.read()
         with warnings.catch_warnings():
             # "always": the default filter shows a repeated message once per process.
@@ -76,15 +78,17 @@ def main(argv=None):
             else:
                 out = convert_bsl_to_ossie(
                     text, model_name=args.name or pathlib.Path(args.input).stem)
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(out)
+        else:
+            sys.stdout.write(out)
+    except UnicodeDecodeError as e:
+        print(f"Error: {args.input} is not UTF-8 text: {e}", file=sys.stderr)
+        return 1
     except (ConversionError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
-
-    if args.output:
-        with open(args.output, "w") as fh:
-            fh.write(out)
-    else:
-        sys.stdout.write(out)
     return 0
 
 
