@@ -49,7 +49,9 @@ from ._common import (
     dump_yaml,
     expression_of,
     join_source,
+    list_of,
     load_yaml,
+    optional,
     pick_expression,
     require_str,
     split_source,
@@ -88,11 +90,20 @@ def convert_bsl_to_ossie(bsl_yaml_str, model_name=None):
     the CLI passes the input file's stem. Information Ossie cannot hold is stashed
     or, where BSL ignores it too, dropped with a warning.
     """
-    doc = load_yaml(bsl_yaml_str)
+    return dump_yaml(convert_document(load_yaml(bsl_yaml_str), model_name))
+
+
+def convert_document(doc, model_name=None):
+    """`convert_bsl_to_ossie` over parsed YAML: a BSL file as a mapping, returning the
+    Ossie model as a mapping."""
     if not isinstance(doc, dict):
         raise ConversionError("a Boring Semantic Layer file must be a mapping of models")
-    model = _convert(doc, model_name or DEFAULT_MODEL_NAME)
-    return dump_yaml(model)
+    if model_name is not None and not isinstance(model_name, str):
+        raise ConversionError("the model name must be a string")
+    try:
+        return _convert(doc, model_name or DEFAULT_MODEL_NAME)
+    except RecursionError as e:
+        raise ConversionError("the file is nested too deeply to convert") from e
 
 
 def _convert(doc, model_name):
@@ -111,6 +122,9 @@ def _convert(doc, model_name):
                 f"model '{name}' has unknown key(s) {unknown}; "
                 f"accepted: {sorted(BSL_MODEL_KEYS)}")
         require_str(cfg, "table", f"model '{name}'")
+        database = optional(cfg, "database", (str, list), f"model '{name}'")
+        if isinstance(database, list):
+            list_of(cfg, "database", str, f"model '{name}'")
         for section in ("dimensions", "measures", "calculated_measures", "joins"):
             if not isinstance(cfg.get(section) or {}, dict):
                 raise ConversionError(f"model '{name}': '{section}' must be a mapping")
@@ -164,8 +178,8 @@ def _convert_dataset(name, cfg, columns):
         # `database` (or a dotted `table`) in a shape the dotted source cannot
         # reproduce: keep both verbatim.
         parts = [] if database is None else (
-            [database] if isinstance(database, str) else list(database))
-        source = ".".join([*(str(p) for p in parts), str(table)])
+            [database] if isinstance(database, str) else database)
+        source = ".".join([*parts, table])
         stash["database"] = database
         stash["table"] = table
     dataset = {"name": name, "source": source}
@@ -656,7 +670,7 @@ def _unconvertible_join(jcfg, configs):
     if unknown:
         return f"unknown keys {unknown}"
     target = jcfg.get("model")
-    if target not in configs:
+    if not isinstance(target, str) or target not in configs:
         return f"model {target!r} is not defined in this file"
     join_type = jcfg.get("type", "one")
     if join_type not in ("one", "many"):

@@ -89,6 +89,11 @@ def main(argv=None):
     except (ConversionError, OSError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
+    except RecursionError:
+        # The converters turn this into a ConversionError where they meet it; this
+        # catches a structure deep enough to load but not to write back out.
+        print(f"Error: {args.input} is nested too deeply to convert", file=sys.stderr)
+        return 1
     return 0
 
 

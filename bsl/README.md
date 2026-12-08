@@ -273,8 +273,13 @@ with a warning on export.
 Conversion raises a `ConversionError` (rather than guessing or emitting something
 invalid) when an input breaks one of these:
 
-- the input YAML is malformed, or not a mapping;
-- import: a model has a key BSL does not accept, no string `table`, or a
+- the input YAML is malformed, nested too deeply to read, or not a mapping;
+- any value the converter reads is the wrong kind: a list where a mapping belongs, a
+  number where a name does, an expression that is not an object of strings.
+  `tests/test_malformed_input.py` replaces every value of the fixtures with every other
+  kind of YAML value and requires each result to convert or raise this error;
+- import: a model has a key BSL does not accept, no string `table`, a `database` that is
+  neither a string nor a list of strings, or a
   `dimensions`/`measures`/`calculated_measures`/`joins` section that is not a mapping;
   a dimension or measure is neither a string nor a mapping with `expr`; or the file
   defines no models;
@@ -287,7 +292,14 @@ invalid) when an input breaks one of these:
 - export: a relationship names an unknown dataset, a field its dataset does not
   declare, or an unknown `cardinality`, or the relationships form a cycle (BSL resolves
   joins in file order and cannot express one);
-- a `BORING_SEMANTIC_LAYER` extension's `data` is not an object.
+- a `BORING_SEMANTIC_LAYER` extension's `data` is not an object, or one of the keys
+  export acts on (`table`, `database`, `alias`, `how`, `expr`, `metadata`, the
+  `extra_*` sections and the boolean markers) is the wrong kind. Keys that only carry
+  a BSL value through (`profile`, `filter`, `is_entity`, ...) are written back as they
+  are, since BSL reads them loosely.
+
+An expression nested too deeply to translate is treated like any other expression
+outside the table: parked on import, dropped with a warning on export.
 
 ## Notes and limitations
 

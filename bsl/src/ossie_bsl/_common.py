@@ -131,6 +131,39 @@ def require_str(obj, key, what):
     return value
 
 
+_KIND_NAMES = {str: "a string", list: "a list", dict: "a mapping", bool: "true or false",
+               type(None): "null"}
+
+
+def expect(value, kinds, what):
+    """Return `value` if it is one of `kinds` (a type or a tuple of types), else raise
+    a ConversionError naming `what`. A boolean is not accepted where a number or a
+    string is wanted, and the other way round."""
+    kinds = kinds if isinstance(kinds, tuple) else (kinds,)
+    if not any(type(value) is kind for kind in kinds):
+        wanted = " or ".join(_KIND_NAMES[kind] for kind in kinds)
+        raise ConversionError(f"{what} must be {wanted}, got {type(value).__name__}")
+    return value
+
+
+def optional(obj, key, kinds, what):
+    """`obj[key]` checked with `expect`, or None when the key is absent or null."""
+    value = obj.get(key)
+    return None if value is None else expect(value, kinds, f"{what}: '{key}'")
+
+
+def list_of(obj, key, kinds, what):
+    """`obj[key]` as a list whose every item is one of `kinds`; [] when absent or
+    null."""
+    value = obj.get(key)
+    if value is None:
+        return []
+    expect(value, list, f"{what}: '{key}'")
+    for item in value:
+        expect(item, kinds, f"{what}: an entry of '{key}'")
+    return value
+
+
 # YAML 1.1 (PyYAML's default, and what Boring Semantic Layer reads with) treats bare
 # on/off/yes/no/y/n as booleans, so a dimension named `on` would silently become the
 # key True. The Loader below uses 1.2 semantics; the Dumper force-quotes those tokens
@@ -175,14 +208,19 @@ def load_yaml(text):
         return yaml.load(text, Loader=_Yaml12Loader)
     except yaml.YAMLError as e:
         raise ConversionError(f"Invalid YAML: {e}") from e
+    except RecursionError as e:
+        raise ConversionError("Invalid YAML: it is nested too deeply to read") from e
 
 
 def dump_yaml(obj):
     """Serialize to YAML, block style, keys in insertion order. YAML-1.1 boolean
     tokens are quoted (see `_represent_str`) so Boring Semantic Layer, which reads with
     `yaml.safe_load`, sees the same strings."""
-    return yaml.dump(obj, Dumper=_Yaml12Dumper, sort_keys=False,
-                     default_flow_style=False, allow_unicode=True)
+    try:
+        return yaml.dump(obj, Dumper=_Yaml12Dumper, sort_keys=False,
+                         default_flow_style=False, allow_unicode=True)
+    except RecursionError as e:
+        raise ConversionError("a value is nested too deeply to write as YAML") from e
 
 
 def is_simple_identifier(name):
@@ -191,10 +229,31 @@ def is_simple_identifier(name):
 
 
 def _extensions(obj):
-    exts = (obj or {}).get("nonportable_extensions") or []
-    if not isinstance(exts, list):
-        raise ConversionError("nonportable_extensions must be a list")
+    exts = list_of(obj or {}, "nonportable_extensions", dict, "an Ossie object")
+    for ext in exts:
+        optional(ext, "vendor_name", str, "a nonportable_extensions entry")
     return exts
+
+
+# What each stash key must be for export to act on it. Keys that only pass a BSL value
+# through (`profile`, `filter`, `is_entity`, ...) are not listed: their meaning is
+# BSL's, and BSL reads them loosely.
+STASH_KINDS = {
+    "table": str,
+    "database": (str, list),
+    "extra_dimensions": dict,
+    "extra_measures": dict,
+    "extra_calculated_measures": dict,
+    "extra_joins": dict,
+    "metadata": dict,
+    "expr": str,
+    "long_form": bool,
+    "column_only": bool,
+    "calculated": bool,
+    "derived": bool,
+    "alias": str,
+    "how": str,
+}
 
 
 def read_stash(obj):
@@ -210,6 +269,13 @@ def read_stash(obj):
                     f"{VENDOR} nonportable_extensions data must be an object")
             data = dict(data)
             data.pop("_v", None)
+            what = f"{VENDOR} nonportable_extensions data"
+            for key, kinds in STASH_KINDS.items():
+                optional(data, key, kinds, what)
+            if isinstance(data.get("database"), list):
+                list_of(data, "database", str, what)
+            for key in data:
+                expect(key, str, f"{what}: a key")
             return data
     return {}
 
@@ -274,12 +340,15 @@ def pick_expression(ossie_expression):
     entry sqlglot can read (SNOWFLAKE, DATABRICKS, BIGQUERY). `(None, None)` means
     nothing translatable was found.
     """
-    expression = ossie_expression or {}
+    expression = expect({} if ossie_expression is None else ossie_expression, dict,
+                        "an expression")
     if expression.get("sql") is not None:
         return _checked_expression(expression["sql"]), DIALECT_OSSIE_SQL
+    entries = list_of(expression, "nonportable_dialects", dict, "an expression")
+    for entry in entries:
+        optional(entry, "dialect", str, "an expression's nonportable_dialects entry")
     dialects = [(d.get("dialect"), d.get("expression"))
-                for d in expression.get("nonportable_dialects") or []
-                if isinstance(d, dict) and d.get("expression") is not None]
+                for d in entries if d.get("expression") is not None]
     by_dialect = dict(dialects)
     for candidate in (DIALECT_OSSIE_SQL, DIALECT_ANSI):
         if candidate in by_dialect:
@@ -341,7 +410,7 @@ def join_source(database, table):
     stashes it verbatim.
     """
     if database is None:
-        return str(table)
+        return table
     parts = [database] if isinstance(database, str) else database
     if not isinstance(parts, list) or not parts:
         return None

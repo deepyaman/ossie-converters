@@ -46,10 +46,13 @@ from ._common import (
     OSSIE_VERSION,
     ConversionError,
     dump_yaml,
+    expect,
     foreign_vendor_extensions,
     is_plain,
     is_query_source,
+    list_of,
     load_yaml,
+    optional,
     pick_expression,
     read_stash,
     require_str,
@@ -72,7 +75,12 @@ def convert_ossie_to_bsl(ossie_yaml_str):
 
     Information BSL cannot hold is dropped with a warning (see README.md).
     """
-    root = load_yaml(ossie_yaml_str)
+    return dump_yaml(convert_document(load_yaml(ossie_yaml_str)))
+
+
+def convert_document(root):
+    """`convert_ossie_to_bsl` over parsed YAML: an Ossie model as a mapping, returning
+    the BSL file as a mapping."""
     if not isinstance(root, dict):
         raise ConversionError("Invalid Apache Ossie YAML: expected a mapping at the root")
     version = str(root.get("version", ""))
@@ -87,7 +95,52 @@ def convert_ossie_to_bsl(ossie_yaml_str):
         raise ConversionError("Root dialects and vendors are not supported by the Ossie spec")
     if not isinstance(root.get("name"), str):
         raise ConversionError("Ossie model requires a string 'name' at the document root")
-    return dump_yaml(_Exporter(root).run())
+    _check_shape(root)
+    try:
+        return _Exporter(root).run()
+    except RecursionError as e:
+        raise ConversionError("the model is nested too deeply to convert") from e
+
+
+def _check_shape(model):
+    """Raise a ConversionError unless every part of the document the converter reads
+    has the kind of value the Ossie schema gives it. Checked once, here, so nothing
+    below has to defend against a list where a mapping belongs."""
+    optional(model, "description", str, "model")
+    datasets = list_of(model, "datasets", dict, "model")
+    for dataset in datasets:
+        what = f"dataset '{require_str(dataset, 'name', 'dataset')}'"
+        require_str(dataset, "source", what)
+        optional(dataset, "description", str, what)
+        list_of(dataset, "primary_key", str, what)
+        list_of(dataset, "unique_keys", list, what)
+        for kind in ("fields", "metrics"):
+            for item in list_of(dataset, kind, dict, what):
+                _check_item(item, f"{what} {kind[:-1]}")
+        read_stash(dataset)
+    for metric in list_of(model, "metrics", dict, "model"):
+        _check_item(metric, "metric")
+    for rel in list_of(model, "relationships", dict, "model"):
+        what = f"relationship '{require_str(rel, 'name', 'relationship')}'"
+        require_str(rel, "from", what)
+        require_str(rel, "to", what)
+        list_of(rel, "from_columns", str, what)
+        list_of(rel, "to_columns", str, what)
+        optional(rel, "cardinality", str, what)
+        read_stash(rel)
+    read_stash(model)
+
+
+def _check_item(item, kind):
+    """A field or a metric."""
+    what = f"{kind} '{require_str(item, 'name', kind)}'"
+    optional(item, "description", str, what)
+    optional(item, "datatype", str, what)
+    optional(item, "dimension", dict, what)
+    pick_expression(optional(item, "expression", dict, what))
+    stash = read_stash(item)
+    for key in stash.get("metadata") or {}:
+        expect(key, str, f"{what}: a stashed metadata key")
 
 
 class _Exporter:
@@ -595,7 +648,7 @@ class _Exporter:
         for name in names:
             for join in (self.out[name].get("joins") or {}).values():
                 target = join.get("model") if isinstance(join, dict) else None
-                if target in after and target != name:
+                if isinstance(target, str) and target in after and target != name:
                     after[name].add(target)
         done = []
         while len(done) < len(names):

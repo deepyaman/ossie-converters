@@ -235,6 +235,8 @@ def parse_sql(sql, dialect):
         return sqlglot.parse_one(sql, read=READABLE_DIALECTS[dialect])
     except (ParseError, TokenError) as e:
         raise Untranslatable(f"cannot parse: {str(e).splitlines()[0]}") from e
+    except RecursionError as e:
+        raise Untranslatable("expression is too deeply nested") from e
 
 
 def translate(sql, dialect, *, strip_table=None, calculated=False):
