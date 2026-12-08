@@ -19,27 +19,33 @@
 
 A BSL file is a mapping of model name -> model (plus an optional top-level
 `profile`). Each model becomes an Ossie dataset; its dimensions become fields, its
-measures and calculated measures become metrics, and its joins become relationships.
-Expressions are Ibis deferred text, translated to ANSI SQL by `ibis_to_sql`.
+measures and calculated measures become dataset-scoped metrics, and its joins become
+relationships. Expressions are Ibis deferred text, translated to SQL by `ibis_to_sql`
+and written as an `ANSI_SQL` entry in `nonportable_dialects`.
 
-What Ossie has no slot for is stashed in a BORING_SEMANTIC_LAYER `custom_extensions`
-entry on the nearest object (see README.md), and an entry whose expression cannot be
-translated is parked whole in its dataset's stash, so export reproduces the file.
-Entries BSL itself ignores (unknown dimension/measure keys) are dropped with a warning.
+A BSL measure and a BSL join key read the columns of the model's table, while an Ossie
+metric and relationship name the dataset's fields; `scoping.DatasetScope` bridges the
+two. A join key no dimension exposes becomes a column-only field, marked in the stash
+so export does not turn it into a dimension.
+
+What Ossie has no slot for is stashed in a BORING_SEMANTIC_LAYER
+`nonportable_extensions` entry on the nearest object (see README.md), and an entry
+whose expression cannot be translated is parked whole in its dataset's stash, so export
+reproduces the file. Entries BSL itself ignores (unknown dimension/measure keys) are
+dropped with a warning.
 """
 
-import ast
 import copy
 
 from . import ibis_to_sql, sql_to_ibis
 from ._common import (
     BSL_MODEL_KEYS,
     DEFAULT_MODEL_NAME,
-    DIALECT_ANSI,
     METADATA_KEY,
     OSSIE_VERSION,
     ConversionError,
     dump_yaml,
+    expression_of,
     join_source,
     load_yaml,
     pick_expression,
@@ -48,6 +54,7 @@ from ._common import (
     warn,
     write_stash,
 )
+from .scoping import DatasetScope
 
 # Keys of a dimension / measure entry in dict form that BSL reads.
 DIMENSION_KEYS = frozenset({
@@ -58,9 +65,18 @@ MEASURE_KEYS = frozenset({"expr", "description", "metadata"})
 JOIN_KEYS = frozenset({"model", "type", "left_on", "right_on", "how"})
 
 # Ossie attributes a BSL entry carries under `metadata.ossie` (written by export).
-FIELD_METADATA_KEYS = ("datatype", "label", "ai_context", "dimension",
-                       "custom_extensions", "expression")
-METRIC_METADATA_KEYS = ("datatype", "ai_context", "custom_extensions", "expression")
+FIELD_METADATA_KEYS = ("datatype", "label", "display_name", "ai_context", "dimension",
+                       "extended_metadata", "nonportable_extensions", "expression")
+METRIC_METADATA_KEYS = ("datatype", "display_name", "ai_context", "extended_metadata",
+                        "nonportable_extensions", "expression", "scope")
+
+# `metadata.ossie.scope` on a measure export wrote from a model-scoped metric.
+SCOPE_MODEL = "model"
+
+# BSL join `type` -> Ossie relationship `cardinality`, read from the declaring model
+# (`from`) to the joined one (`to`). `one` says each row of the declaring model matches
+# at most one joined row, which is ManyToOne, the default, so it is left unwritten.
+JOIN_CARDINALITY = {"one": None, "many": "OneToMany"}
 
 
 def convert_bsl_to_ossie(bsl_yaml_str, model_name=None):
@@ -100,29 +116,33 @@ def _convert(doc, model_name):
     if not configs:
         raise ConversionError("the file defines no models")
 
-    metric_names = _metric_names(configs)
-    converted, metrics, relationships = [], [], []
-    rel_names = set()
+    # Fields first: joins and measures both resolve names against them.
+    datasets, stashes, entities = {}, {}, {}
     for name, cfg in configs.items():
-        dataset, stash, entities = _convert_dataset(name, cfg)
-        converted.append((dataset, stash, entities))
-        metrics.extend(_convert_measures(name, cfg, metric_names, stash))
-        relationships.extend(
-            _convert_joins(name, cfg, configs, datasets_stash=stash, taken=rel_names))
-    join_keys = {}
-    for rel in relationships:
-        join_keys.setdefault(rel["to"], set()).add(tuple(rel["to_columns"]))
-    datasets = []
-    for dataset, stash, entities in converted:
-        _finish_dataset(dataset, entities, join_keys.get(dataset["name"], set()))
-        write_stash(dataset, stash)
-        datasets.append(dataset)
+        datasets[name], stashes[name], entities[name] = _convert_dataset(name, cfg)
 
-    model = {"version": OSSIE_VERSION, "name": model_name, "datasets": datasets}
+    relationships, rel_names = [], set()
+    for name, cfg in configs.items():
+        relationships.extend(_convert_joins(name, cfg, configs, datasets, stashes[name],
+                                            taken=rel_names))
+
+    metrics = []
+    for name, cfg in configs.items():
+        local, lifted = _convert_measures(name, cfg, datasets[name], stashes[name])
+        if local:
+            datasets[name]["metrics"] = local
+        metrics.extend(lifted)
+
+    for name, dataset in datasets.items():
+        _finish_dataset(dataset, entities[name], _one_side_keys(name, relationships))
+        write_stash(dataset, stashes[name])
+
+    model = {"version": OSSIE_VERSION, "name": model_name,
+             "datasets": list(datasets.values())}
     if relationships:
         model["relationships"] = relationships
     if metrics:
-        model["metrics"] = metrics
+        model["metrics"] = _unique_metrics(metrics)
     if "profile" in doc:
         write_stash(model, {"profile": doc["profile"]})
     return model
@@ -164,14 +184,15 @@ def _convert_dataset(name, cfg):
     return dataset, stash, entities
 
 
-def _finish_dataset(dataset, entities, join_keys):
+def _finish_dataset(dataset, entities, one_side_keys):
     """Derive the primary key, then write each field's stash."""
-    _derive_primary_key(dataset, entities, join_keys)
-    _reorder(dataset, ("name", "source", "primary_key", "description", "fields"))
+    _derive_primary_key(dataset, entities, one_side_keys)
+    _reorder(dataset, ("name", "source", "primary_key", "description", "fields",
+                       "metrics"))
     for field in dataset.get("fields") or []:
         write_stash(field, field.pop("_stash"))
-        if "custom_extensions" in field:
-            field["custom_extensions"] = field.pop("custom_extensions")
+        if "nonportable_extensions" in field:
+            field["nonportable_extensions"] = field.pop("nonportable_extensions")
 
 
 def _split(source):
@@ -181,50 +202,36 @@ def _split(source):
         return None
 
 
-def _derive_primary_key(dataset, entities, join_keys):
-    """A single entity dimension over a bare column is the dataset's primary key; its
-    `is_entity` stash entry is then redundant (export regenerates it from the key).
+def _one_side_keys(dataset, relationships):
+    """The key each relationship expects `dataset` to be unique on: its `to_columns`
+    where it is the `to` of a ManyToOne, its `from_columns` where it is the `from` of
+    a OneToMany."""
+    keys = set()
+    for rel in relationships:
+        many = rel.get("cardinality") == "OneToMany"
+        if rel["from" if many else "to"] == dataset:
+            keys.add(tuple(rel["from_columns" if many else "to_columns"]))
+    return keys
 
-    Not when another field reads the same column (export could not tell which one
-    the key marks), nor when a join reaches this dataset on another column (the key
-    would not cover that relationship's `to_columns`); the flag stays stashed.
+
+def _derive_primary_key(dataset, entities, one_side_keys):
+    """A single entity dimension is the dataset's primary key; its `is_entity` stash
+    entry is then redundant (export regenerates it from the key).
+
+    Not when a join reaches this dataset's one side on another field: the key would
+    not cover that relationship's columns, which the Ossie validator reports. The flag
+    then stays stashed.
     """
     if len(entities) != 1:
         return
     field = entities[0]
-    column = _bare_column(pick_expression(field["expression"])[0])
-    if column is None:
+    if any(key != (field["name"],) for key in one_side_keys):
         return
-    readers = [f for f in dataset.get("fields") or []
-               if _bare_column(pick_expression(f["expression"])[0]) == column]
-    if len(readers) != 1 or any(key != (column,) for key in join_keys):
-        return
-    dataset["primary_key"] = [column]
-    stash = field.pop("_stash")
-    stash.pop("is_entity", None)
-    field["_stash"] = stash
+    dataset["primary_key"] = [field["name"]]
+    field["_stash"].pop("is_entity", None)
 
 
-def _bare_column(sql):
-    text, why = sql_to_ibis.translate(sql, DIALECT_ANSI)
-    if why is not None:
-        return None
-    ref = ibis_to_sql.parse_ibis(text).body
-    if not _is_ref(ref):
-        return None
-    tree = sql_to_ibis.parse_sql(sql, DIALECT_ANSI)
-    return tree.name
-
-
-def _is_ref(node):
-    if isinstance(node, ast.Attribute):
-        return isinstance(node.value, ast.Name) and node.value.id == "_"
-    if isinstance(node, ast.Subscript):
-        return isinstance(node.value, ast.Name) and node.value.id == "_"
-    return False
-
-
-def _entry(model, kind, name, cfg, known):
+def _entry(model, kind, name, cfg, known, quiet=False):
     """Split a dimension/measure entry into (expr, description, dict-form extras)."""
     scope = f"{model}.{name}"
     if isinstance(cfg, str):
@@ -234,7 +241,7 @@ def _entry(model, kind, name, cfg, known):
     if "expr" not in cfg:
         raise ConversionError(f"{kind} '{scope}' must specify 'expr' in dict form")
     ignored = sorted(set(cfg) - known)
-    if ignored:
+    if ignored and not quiet:
         warn(scope, f"keys {ignored} are not read by Boring Semantic Layer; dropped")
     metadata = cfg.get("metadata")
     if metadata is not None and not isinstance(metadata, dict):
@@ -251,8 +258,7 @@ def _convert_dimension(model, name, cfg, dataset_stash):
         dataset_stash.setdefault("extra_dimensions", {})[name] = cfg
         return None, False
     extras = extras or {}
-    field = {"name": name,
-             "expression": {"dialects": [{"dialect": DIALECT_ANSI, "expression": sql}]}}
+    field = {"name": name, "expression": expression_of(sql)}
     stash = {}
     if extras.get("is_time_dimension") is True:
         field["dimension"] = {"is_time": True}
@@ -266,35 +272,43 @@ def _convert_dimension(model, name, cfg, dataset_stash):
             stash[key] = extras[key]
     if extras and set(extras) == {"expr"}:
         stash["long_form"] = True
+
+    def to_ibis(sql, dialect):
+        return sql_to_ibis.translate(sql, dialect, strip_table=model)[0]
+
     _restore_metadata(field, extras.get("metadata"), FIELD_METADATA_KEYS, stash,
-                      f"{model}.{name}", expr, strip_table=model)
-    if "expr" not in stash and sql_to_ibis.translate(
-            pick_expression(field["expression"])[0],
-            pick_expression(field["expression"])[1], strip_table=model)[0] != expr:
+                      f"{model}.{name}", expr, to_ibis)
+    if to_ibis(*pick_expression(field["expression"])) != expr:
         stash["expr"] = expr
     field["_stash"] = stash
     return field, extras.get("is_entity") is True
 
 
-def _restore_metadata(obj, metadata, keys, stash, scope, expr, **context):
-    """Move Ossie attributes out of `metadata.ossie`; keep any other keys in the stash."""
+def _restore_metadata(obj, metadata, keys, stash, scope, expr, to_ibis):
+    """Move Ossie attributes out of `metadata.ossie`; keep any other keys in the stash.
+
+    `to_ibis(sql, dialect)` is the export translation of a stored Ossie expression,
+    which is restored only while it still yields the BSL `expr`. Returns False when a
+    stored expression was discarded because the BSL entry has changed since export.
+    """
     if not metadata:
         if metadata is not None:
             stash["metadata"] = metadata
-        return
+        return True
     user = {k: v for k, v in metadata.items() if k != METADATA_KEY}
     if user or METADATA_KEY not in metadata:
         stash["metadata"] = user
     ossie = metadata.get(METADATA_KEY)
     if ossie is None:
-        return
+        return True
     if not isinstance(ossie, dict):
         raise ConversionError(f"{scope}: metadata.{METADATA_KEY} must be a mapping")
     unknown = sorted(set(ossie) - set(keys))
     if unknown:
         warn(scope, f"metadata.{METADATA_KEY} keys {unknown} are not Ossie attributes; dropped")
+    current = True
     for key in keys:
-        if key not in ossie:
+        if key not in ossie or key == "scope":
             continue
         value = copy.deepcopy(ossie[key])
         if key == "dimension" and value is None:
@@ -304,14 +318,17 @@ def _restore_metadata(obj, metadata, keys, stash, scope, expr, **context):
             continue
         if key == "expression":
             sql, dialect = pick_expression(value)
-            if sql is None or sql_to_ibis.translate(sql, dialect, **context)[0] != expr:
+            if sql is None or to_ibis(sql, dialect) != expr:
                 warn(scope, "expression changed since export; the stored Ossie "
                      "expression no longer matches it and is replaced by the translation")
+                current = False
                 continue
         obj[key] = value
     # Ossie key order: dimension and label come right after the expression.
-    _reorder(obj, ("name", "expression", "dimension", "label", "description",
-                   "datatype", "ai_context", "custom_extensions"))
+    _reorder(obj, ("name", "expression", "dimension", "label", "display_name",
+                   "description", "datatype", "ai_context", "extended_metadata",
+                   "nonportable_extensions"))
+    return current
 
 
 def _reorder(obj, order):
@@ -329,141 +346,195 @@ def _text(value, what):
 
 # -- measures ------------------------------------------------------------------
 
-def _metric_names(configs):
-    """BSL (model, measure) -> Ossie metric name. Ossie metric names are global, so a
-    name used by two models becomes `<model>__<name>` on both."""
-    owners = {}
-    for model, cfg in configs.items():
-        for section in ("measures", "calculated_measures"):
-            for name in cfg.get(section) or {}:
-                owners.setdefault(str(name), []).append(model)
-    names, taken = {}, set()
-    for model, cfg in configs.items():
-        for section in ("measures", "calculated_measures"):
-            for name in cfg.get(section) or {}:
-                name = str(name)
-                ossie = name if len(owners[name]) == 1 else f"{model}__{name}"
-                base, n = ossie, 2
-                while ossie in taken:
-                    ossie, n = f"{base}_{n}", n + 1
-                taken.add(ossie)
-                names[(model, name)] = ossie
-    return names
-
-
-def _convert_measures(model, cfg, metric_names, dataset_stash):
-    metrics = []
-    for name, mcfg in (cfg.get("measures") or {}).items():
-        metric = _convert_measure(model, str(name), mcfg, metric_names, dataset_stash,
-                                  calculated=False, scope_names=None)
-        if metric is not None:
-            metrics.append(metric)
-
+def _convert_measures(model, cfg, dataset, dataset_stash):
+    """Convert a model's measures. Returns (dataset-scoped metrics, model-scoped
+    metrics): a measure is model-scoped only when export wrote it from one."""
+    scope = DatasetScope(model, dataset.get("fields"))
+    taken = {f["name"] for f in dataset.get("fields") or []}
+    measures = {str(k): v for k, v in (cfg.get("measures") or {}).items()}
     calcs = {str(k): v for k, v in (cfg.get("calculated_measures") or {}).items()}
-    if calcs:
-        # A calculated measure may name any measure of its model; one that names a
-        # measure which could not be translated is itself parked, so iterate until
-        # the set of usable names is stable.
-        usable = {n for (m, n) in metric_names if m == model}
-        usable -= set(dataset_stash.get("extra_measures") or {})
-        while True:
-            scope_names = {n: metric_names[(model, n)] for n in usable}
-            refused = {n for n, c in calcs.items() if n in usable and
-                       _calc_sql(model, n, c, scope_names)[1] is not None}
-            if not refused:
-                break
-            usable -= refused
-        for name, mcfg in calcs.items():
-            metric = _convert_measure(model, name, mcfg, metric_names, dataset_stash,
-                                      calculated=True, scope_names=scope_names)
-            if metric is not None:
-                metrics.append(metric)
-    return metrics
+
+    # Measure name -> its dataset-scoped SQL, which a calculated measure inlines.
+    sqls, refused = {}, {}
+    for name, mcfg in measures.items():
+        sql, why = scope.metric_to_sql(_expr(model, "measure", name, mcfg))
+        sql, why = _claim(name, sql, why, taken)
+        if why is None:
+            sqls[name] = sql
+        else:
+            refused[name] = why
+    # A calculated measure may name any measure of its model, including another
+    # calculated one declared later; one that names a measure which was refused is
+    # itself refused. Translate until no more resolve.
+    pending = [n for n in calcs if n not in measures]
+    while pending:
+        waiting = []
+        for name in pending:
+            sql, why = scope.calculated_to_sql(
+                _expr(model, "calculated measure", name, calcs[name]), sqls)
+            if why is None:
+                sql, why = _claim(name, sql, why, taken)
+            if why is None:
+                sqls[name] = sql
+            else:
+                refused[name] = why
+                waiting.append(name)
+        if len(waiting) == len(pending):
+            break
+        pending = waiting
+
+    local, lifted = [], []
+    for calculated, entries in ((False, measures), (True, calcs)):
+        kind = "calculated measure" if calculated else "measure"
+        for name, mcfg in entries.items():
+            if calculated and name in measures:
+                why = "a measure of the same name exists"
+            else:
+                why = refused.get(name) if name not in sqls else None
+            if why is not None:
+                warn(f"{model}.{name}", f"{kind} not translated ({why}); kept in the stash")
+                key = "extra_calculated_measures" if calculated else "extra_measures"
+                dataset_stash.setdefault(key, {})[name] = mcfg
+                continue
+            metric, model_scoped = _convert_measure(
+                model, name, mcfg, sqls, scope, calculated=calculated)
+            (lifted if model_scoped else local).append(metric)
+    return local, lifted
 
 
-def _calc_sql(model, name, cfg, scope_names):
-    expr = cfg if isinstance(cfg, str) else (cfg or {}).get("expr")
-    return ibis_to_sql.translate(expr, calculated=True, measure_names=scope_names)
+def _claim(name, sql, why, taken):
+    """Refuse a measure whose name a field or an earlier measure already has: a
+    dataset's fields and metrics share one namespace."""
+    if why is None and name in taken:
+        return None, "its name is already used by a dimension or measure of this model"
+    if why is None:
+        taken.add(name)
+    return sql, why
 
 
-def _convert_measure(model, name, cfg, metric_names, dataset_stash, *, calculated,
-                     scope_names):
+def _expr(model, kind, name, cfg):
+    return _entry(model, kind, name, cfg, MEASURE_KEYS, quiet=True)[0]
+
+
+def _convert_measure(model, name, cfg, sqls, scope, *, calculated):
     kind = "calculated measure" if calculated else "measure"
     expr, description, extras = _entry(model, kind, name, cfg, MEASURE_KEYS)
-    if calculated:
-        sql, why = ibis_to_sql.translate(expr, calculated=True, measure_names=scope_names)
-        context = {"names": {v: k for k, v in scope_names.items()}, "calculated": True}
-    else:
-        sql, why = ibis_to_sql.translate(expr, qualifier=model)
-        context = {"strip_table": model}
-    if why is not None:
-        warn(f"{model}.{name}", f"{kind} not translated ({why}); kept in the stash")
-        key = "extra_calculated_measures" if calculated else "extra_measures"
-        dataset_stash.setdefault(key, {})[name] = cfg
-        return None
     extras = extras or {}
-    ossie_name = metric_names[(model, name)]
-    metric = {"name": ossie_name,
-              "expression": {"dialects": [{"dialect": DIALECT_ANSI, "expression": sql}]}}
+    metric = {"name": name, "expression": expression_of(sqls[name])}
     if description is not None:
         metric["description"] = _text(description, f"{kind} '{model}.{name}' description")
-    stash = {"model": model}
-    if ossie_name != name:
-        stash["measure_name"] = name
-    if calculated:
-        stash["calculated"] = True
+    stash = {}
     if extras and set(extras) == {"expr"}:
         stash["long_form"] = True
-    _restore_metadata(metric, extras.get("metadata"), METRIC_METADATA_KEYS, stash,
-                      f"{model}.{name}", expr, **context)
-    picked, dialect = pick_expression(metric["expression"])
-    if sql_to_ibis.translate(picked, dialect, **context)[0] != expr:
-        stash["expr"] = expr
+
+    def to_ibis(sql, dialect):
+        return scope.metric_to_ibis(sql, dialect)[0]
+
+    def model_to_ibis(sql, dialect):
+        if calculated:
+            return scope.calculated_to_ibis(sql, dialect, {n: n for n in sqls})[0]
+        return scope.metric_to_ibis(sql, dialect, model_scoped=True)[0]
+
+    metadata = extras.get("metadata")
+    ossie = metadata.get(METADATA_KEY) if isinstance(metadata, dict) else None
+    model_scoped = isinstance(ossie, dict) and ossie.get("scope") == SCOPE_MODEL
+    if isinstance(ossie, dict) and "scope" in ossie and not model_scoped:
+        warn(f"{model}.{name}", f"metadata.{METADATA_KEY}.scope {ossie['scope']!r} is "
+             f"not '{SCOPE_MODEL}'; ignored")
+    if model_scoped and "expression" not in ossie:
+        warn(f"{model}.{name}", f"metadata.{METADATA_KEY}.scope is '{SCOPE_MODEL}' but "
+             "no model-scoped expression is stored; imported as a dataset-scoped metric")
+        model_scoped = False
+    current = _restore_metadata(metric, metadata, METRIC_METADATA_KEYS, stash,
+                                f"{model}.{name}", expr,
+                                model_to_ibis if model_scoped else to_ibis)
+    model_scoped = model_scoped and current
+    if not model_scoped:
+        if calculated:
+            stash["calculated"] = True
+        if to_ibis(*pick_expression(metric["expression"])) != expr:
+            stash["expr"] = expr
     write_stash(metric, stash)
-    if "custom_extensions" in metric:
-        metric["custom_extensions"] = metric.pop("custom_extensions")
-    return metric
+    if "nonportable_extensions" in metric:
+        metric["nonportable_extensions"] = metric.pop("nonportable_extensions")
+    return metric, model_scoped
+
+
+def _unique_metrics(metrics):
+    """Model-scoped metric names are unique across the model. Two models can each
+    hold a measure export wrote from a model-scoped metric of one name only if the
+    file was edited; the later one is dropped."""
+    seen, out = set(), []
+    for metric in metrics:
+        if metric["name"] in seen:
+            warn(f"metric '{metric['name']}'", "a model-scoped metric of this name "
+                 "was already imported from another model; dropped")
+            continue
+        seen.add(metric["name"])
+        out.append(metric)
+    return out
 
 
 # -- joins ---------------------------------------------------------------------
 
-def _convert_joins(model, cfg, configs, *, datasets_stash, taken):
+def _convert_joins(model, cfg, configs, datasets, dataset_stash, *, taken):
     relationships = []
     for alias, jcfg in (cfg.get("joins") or {}).items():
         alias = str(alias)
         reason = _unconvertible_join(jcfg, configs)
         if reason:
             warn(f"{model}.joins.{alias}", f"join not converted ({reason}); kept in the stash")
-            datasets_stash.setdefault("extra_joins", {})[alias] = jcfg
+            dataset_stash.setdefault("extra_joins", {})[alias] = jcfg
             continue
         target = jcfg["model"]
-        join_type = jcfg.get("type", "one")
-        if join_type == "many":
-            from_ds, to_ds = target, model
-            from_col, to_col = jcfg["right_on"], jcfg["left_on"]
-        else:
-            from_ds, to_ds = model, target
-            from_col, to_col = jcfg["left_on"], jcfg["right_on"]
         base = alias if alias != target else f"{model}_to_{target}"
         name, n = base, 2
         while name in taken:
             name, n = f"{base}_{n}", n + 1
         taken.add(name)
-        rel = {"name": name, "from": from_ds, "to": to_ds,
-               "from_columns": [from_col], "to_columns": [to_col]}
+        rel = {"name": name, "from": model, "to": target,
+               "from_columns": [_key_field(datasets[model], configs[model], jcfg["left_on"])],
+               "to_columns": [_key_field(datasets[target], configs[target], jcfg["right_on"])]}
+        cardinality = JOIN_CARDINALITY[jcfg.get("type", "one")]
+        if cardinality is not None:
+            rel["cardinality"] = cardinality
         stash = {}
         if alias != target:
             stash["alias"] = alias
         if "type" not in jcfg:
             stash["type"] = None
-        elif join_type == "many":
-            stash["type"] = "many"
-            stash["declared_on"] = model
         if "how" in jcfg:
             stash["how"] = jcfg["how"]
         write_stash(rel, stash)
         relationships.append(rel)
     return relationships
+
+
+def _key_field(dataset, cfg, column):
+    """The field of `dataset` a join key names: a BSL join key is a column of the
+    model's table, an Ossie relationship names fields.
+
+    A dimension that passes the column through is that field. Otherwise the column is
+    declared as a field of its own, marked `column_only` so export does not write it
+    as a dimension.
+    """
+    scope = DatasetScope(dataset["name"], dataset.get("fields"))
+    found = scope.field_for(column)
+    if found is not None:
+        return found
+    taken = {str(n).casefold() for section in ("dimensions", "measures",
+                                               "calculated_measures")
+             for n in cfg.get(section) or {}}
+    taken |= {f["name"].casefold() for f in dataset.get("fields") or []}
+    name, n = column, 2
+    while name.casefold() in taken:
+        name, n = f"{column}_{n}", n + 1
+    dataset.setdefault("fields", []).append({
+        "name": name,
+        "expression": expression_of(ibis_to_sql.render(ibis_to_sql.column(column))),
+        "_stash": {"column_only": True},
+    })
+    return name
 
 
 def _unconvertible_join(jcfg, configs):

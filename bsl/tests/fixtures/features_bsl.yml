@@ -21,7 +21,8 @@
 # column, non-canonical expression spacing, free-form metadata, a dimension and a
 # calculated measure that cannot be translated (nested access, `_.all`), a `many`
 # join, a join alias that differs from the model name, a `cross` join and an `inner`
-# join (both parked), and a measure name used by two models.
+# join (both parked), a join on columns no dimension exposes, and a measure name used
+# by two models.
 
 profile:
   type: duckdb
@@ -97,6 +98,10 @@ orders:
       type: many
       left_on: order_id
       right_on: order_id
+    stores:
+      model: stores
+      left_on: store_key
+      right_on: id
     calendar:
       model: dates
       type: cross
@@ -125,3 +130,8 @@ shipments:
   dimensions:
     order_id: _.order_id
     shipped_at: _.shipped_at
+
+stores:
+  table: stores
+  dimensions:
+    store_name: _.name

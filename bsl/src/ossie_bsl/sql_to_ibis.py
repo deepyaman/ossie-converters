@@ -237,28 +237,31 @@ def parse_sql(sql, dialect):
         raise Untranslatable(f"cannot parse: {str(e).splitlines()[0]}") from e
 
 
-def column_qualifiers(sql, dialect):
-    """The set of table qualifiers on column references in `sql` (empty for bare
-    columns). Raises Untranslatable if the SQL cannot be parsed."""
-    tree = parse_sql(sql, dialect)
-    return {c.table for c in tree.find_all(exp.Column) if c.table}
-
-
-def translate(sql, dialect, *, strip_table=None, names=None, calculated=False):
+def translate(sql, dialect, *, strip_table=None, calculated=False):
     """Translate one Ossie SQL expression to Ibis deferred text.
 
-    `strip_table` is the dataset whose qualifier is dropped (`orders.amount` ->
-    `_.amount` on the `orders` model); any other qualifier is refused. `names` maps a
-    bare SQL name to the BSL name it becomes (a metric's measure name, in a
-    calculated measure). `calculated` selects the calculated-measure scope.
+    Every column is read as a column of the model's table. `strip_table` is the
+    dataset whose own qualifier is dropped (`orders.amount` -> `_.amount` on the
+    `orders` model); any other qualifier is refused. A metric expression, whose names
+    are fields rather than columns, goes through `scoping.DatasetScope` first, which
+    resolves them and calls `translate_tree`. `calculated` selects the
+    calculated-measure scope, where a name is a measure.
 
     Returns `(text, None)`, or `(None, reason)` when the expression is refused.
     """
     try:
         tree = parse_sql(sql, dialect)
+    except Untranslatable as e:
+        return None, str(e)
+    return translate_tree(tree, strip_table=strip_table, calculated=calculated)
+
+
+def translate_tree(tree, *, strip_table=None, calculated=False):
+    """`translate` for an expression that is already parsed."""
+    try:
         if not _references_table(tree):
             raise Untranslatable("expression references no column")
-        translator = _Translator(strip_table, names or {}, calculated)
+        translator = _Translator(strip_table, calculated)
         text, _prec = translator.visit(tree)
     except Untranslatable as e:
         return None, str(e)
@@ -280,9 +283,8 @@ def _references_table(node):
 
 
 class _Translator:
-    def __init__(self, strip_table, names, calculated):
+    def __init__(self, strip_table, calculated):
         self.strip_table = strip_table
-        self.names = names
         self.calculated = calculated
         self.in_aggregate = False
 
@@ -329,9 +331,7 @@ class _Translator:
             if self.strip_table is None or node.table != self.strip_table:
                 raise Untranslatable(
                     f"column {node.sql()} belongs to another dataset")
-        name = node.name
-        name = self.names.get(name, name)
-        return name_ref(name, calculated=self.calculated), _P_ATOM
+        return name_ref(node.name, calculated=self.calculated), _P_ATOM
 
     def visit_Literal(self, node):
         if node.is_string:

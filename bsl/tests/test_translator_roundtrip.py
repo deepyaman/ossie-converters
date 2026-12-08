@@ -31,6 +31,7 @@ import pytest
 import sqlglot
 
 from ossie_bsl import ibis_to_sql, sql_to_ibis
+from ossie_bsl.scoping import DatasetScope
 
 SEEDS = range(300)
 
@@ -133,16 +134,18 @@ def test_dimension_expressions_round_trip(seed):
     text, sql = _draw(seed, lambda g: g.pick(lambda: g.num(3), lambda: g.str(3),
                                              lambda: g.bool(3)))
     sqlglot.parse_one(sql)
-    back, why = sql_to_ibis.translate(sql, "ANSI_SQL")
+    back, why = sql_to_ibis.translate(sql, "OSSIE_SQL_2026")
     assert why is None, (text, sql, why)
     assert _same_ast(back, text), (text, sql, back)
     assert ibis_to_sql.translate(back) == (sql, None)
 
 
 @pytest.mark.parametrize("seed", SEEDS)
-def test_measure_expressions_round_trip_with_the_dataset_qualifier(seed):
-    text, sql = _draw(seed, lambda g: g.measure(2), qualifier="orders")
-    back, why = sql_to_ibis.translate(sql, "ANSI_SQL", strip_table="orders")
+def test_measure_expressions_round_trip_as_dataset_scoped_metrics(seed):
+    # No declared fields, so every column is written `source.column`.
+    scope = DatasetScope("orders", [])
+    text, sql = _draw(seed, lambda g: g.measure(2), columns=scope.column)
+    back, why = scope.metric_to_ibis(sql, "OSSIE_SQL_2026")
     assert why is None, (text, sql, why)
     assert _same_ast(back, text), (text, sql, back)
-    assert ibis_to_sql.translate(back, qualifier="orders") == (sql, None)
+    assert scope.metric_to_sql(back) == (sql, None)

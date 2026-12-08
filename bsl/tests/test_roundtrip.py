@@ -56,10 +56,10 @@ def strip_dropped(model, *, metrics=(), relationships=(), renamed=None):
     unique keys and composite primary keys, relationship ai_context, unrepresentable
     relationships and their names, and the named metrics."""
     model = copy.deepcopy(model)
-    for key in ("description", "ai_context", "custom_extensions"):
+    for key in ("description", "ai_context", "nonportable_extensions"):
         model.pop(key, None)
     for ds in model["datasets"]:
-        for key in ("ai_context", "unique_keys", "custom_extensions"):
+        for key in ("ai_context", "unique_keys", "nonportable_extensions"):
             ds.pop(key, None)
         if len(ds.get("primary_key") or []) > 1:
             ds.pop("primary_key")
@@ -102,9 +102,10 @@ def test_tpcds_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
 def test_hand_authored_ossie_to_bsl_to_ossie_loses_only_what_is_documented():
     text = load_fixture("hand_authored_ossie.yaml")
     _, back = _ossie_trip(text, "shop")
+    assert_ossie_is_valid(text, "shop")
     expected = strip_dropped(
         parse(text),
-        metrics={"order_count", "revenue_per_order", "revenue_per_customer"},
+        metrics={"revenue_per_customer"},
         relationships={"orders_regions"})
     assert by_name_model(strip_bsl(back)) == by_name_model(expected)
 

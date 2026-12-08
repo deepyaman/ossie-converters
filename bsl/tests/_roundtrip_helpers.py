@@ -25,14 +25,15 @@ used by test_roundtrip.py). Both implement the small `Rnd` interface
 
 The builders generate inside the *round-trippable subset*: shapes the converter
 reproduces exactly. Losses the README documents (cross-dataset and window metrics,
-composite keys, multi-column joins, relationship names) are left to the unit tests.
+composite keys, multi-column and computed join keys, relationship names) are left to
+the unit tests.
 Expressions are written by running the converter's own translators over canonical
 Ibis text, so the expected spelling is never restated here.
 """
 
 import copy
-import json
 import random
+import re
 import string
 import warnings
 
@@ -86,11 +87,22 @@ class _Names:
         return f"{prefix}{i}"
 
 
+# The names `_Names` hands out. A column is never called one of them: a dimension
+# that reads a column named like another dimension is legal, but the Ossie validator
+# warns that the author may have meant the field, and the gate lets no warning pass.
+_GENERATED_NAME = re.compile(r"(m|d|c|j|ds|f|metric)\d+\Z")
+
+
+def _column(rnd):
+    name = rnd.colname()
+    return name + "_" if _GENERATED_NAME.match(name) else name
+
+
 def _columns(rnd, n):
     """`n` distinct column names."""
     seen = []
     while len(seen) < n:
-        c = rnd.colname()
+        c = _column(rnd)
         if c not in seen:
             seen.append(c)
     return seen
@@ -126,7 +138,7 @@ def build_bsl(rnd):
         if rnd.chance(0.5):
             cfg["description"] = rnd.text()
         if rnd.chance(0.15):
-            cfg["filter"] = f"{name_ref(rnd.colname())} != 'x'"
+            cfg["filter"] = f"{name_ref(_column(rnd))} != 'x'"
         dims = _bsl_dimensions(rnd, names)
         if dims:
             cfg["dimensions"] = dims
@@ -177,7 +189,7 @@ def _bsl_measures(rnd, names):
     measures = {}
     pool = ["n", "total", "avg_x", "units"]  # shared across models: name collisions
     for mname in pool[:rnd.count(0, 3)]:
-        expr = _aggregate(rnd, rnd.colname())
+        expr = _aggregate(rnd, _column(rnd))
         if rnd.chance(0.5):
             measures[mname] = expr
         else:
@@ -207,8 +219,8 @@ def _bsl_joins(rnd, names, earlier):
         join = {"model": target}
         if rnd.chance(0.85):
             join["type"] = rnd.pick(["one", "one", "many"])
-        join["left_on"] = rnd.colname()
-        join["right_on"] = rnd.colname()
+        join["left_on"] = _column(rnd)
+        join["right_on"] = _column(rnd)
         if rnd.chance(0.1):
             join["how"] = "left"
         joins[alias] = join
@@ -225,8 +237,11 @@ def _sql(text, **kwargs):
     return sql
 
 
-def _expression(sql):
-    return {"dialects": [{"dialect": "ANSI_SQL", "expression": sql}]}
+def _expression(rnd, sql):
+    """The portable top-level `sql`, or the ANSI_SQL entry the importers write."""
+    if rnd.chance(0.5):
+        return {"sql": sql}
+    return {"nonportable_dialects": [{"dialect": "ANSI_SQL", "expression": sql}]}
 
 
 def build_ossie(rnd):
@@ -236,41 +251,53 @@ def build_ossie(rnd):
         dname = names.next("ds")
         parts = [rnd.colname() for _ in range(rnd.count(1, 3))]
         ds = {"name": dname, "source": ".".join(parts)}
-        fields, bare = [], []
+        # `plain` holds the fields that are a column and nothing else: the only ones
+        # a BSL join can name.
+        fields, plain = [], []
         for col in _columns(rnd, rnd.count(0, 4)):
             text = _scalar(rnd, col)
-            field = {"name": names.next("f"), "expression": _expression(_sql(text))}
+            field = {"name": names.next("f"), "expression": _expression(rnd, _sql(text))}
             if text == name_ref(col):
-                bare.append(col)
+                plain.append(field["name"])
             if rnd.chance(0.3):
                 field["dimension"] = {"is_time": rnd.chance(0.6)}
             if rnd.chance(0.25):
                 field["label"] = rnd.text()
+            if rnd.chance(0.2):
+                field["display_name"] = rnd.text()
             if rnd.chance(0.4):
                 field["description"] = rnd.text()
             if rnd.chance(0.4):
                 field["datatype"] = rnd.pick(_DATATYPES)
             if rnd.chance(0.2):
                 field["ai_context"] = rnd.pick([rnd.text(), {"synonyms": [rnd.text()]}])
+            if rnd.chance(0.2):
+                field["extended_metadata"] = rnd.pick(
+                    [{"hidden": True}, {"group_labels": [rnd.text()]},
+                     {"default_aggregation": "sum"}])
             fields.append(field)
-        if bare and rnd.chance(0.5):
-            ds["primary_key"] = [rnd.pick(bare)]
+        if fields and rnd.chance(0.5):
+            # A key names a field, computed or not.
+            ds["primary_key"] = [rnd.pick(plain or [f["name"] for f in fields])]
         if rnd.chance(0.4):
             ds["description"] = rnd.text()
         if fields:
             ds["fields"] = fields
+        ds["_plain"] = plain
         for target in datasets:
-            if rnd.chance(0.4):
-                key = (target.get("primary_key") or [rnd.colname()])[0]
-                relationships.append({
-                    "name": f"{dname}_to_{target['name']}", "from": dname,
-                    "to": target["name"], "from_columns": [rnd.colname()],
-                    "to_columns": [key]})
+            rel = _ossie_relationship(rnd, ds, target)
+            if rel is not None and rnd.chance(0.4):
+                relationships.append(rel)
+        local = _ossie_dataset_metrics(rnd, ds)
+        if local:
+            ds["metrics"] = local
         datasets.append(ds)
-        metrics.extend(_ossie_metrics(rnd, names, dname, single=False))
+        metrics.extend(_ossie_model_metrics(rnd, names, ds))
+    for ds in datasets:
+        del ds["_plain"]
     if len(datasets) == 1 and rnd.chance(0.5):
         metrics.append({"name": names.next("metric"),
-                        "expression": _expression("COUNT(*)")})
+                        "expression": _expression(rnd, "COUNT(*)")})
     model = {"version": OSSIE_VERSION, "name": "generated", "datasets": datasets}
     if relationships:
         model["relationships"] = relationships
@@ -279,23 +306,75 @@ def build_ossie(rnd):
     return model
 
 
-def _ossie_metrics(rnd, names, dname, single):
+def _ossie_relationship(rnd, ds, target):
+    """A relationship from `ds` to `target` on fields a BSL join can name, or None.
+    The side the cardinality calls "one" is joined on its key when it has one, as the
+    validator expects."""
+    many = rnd.chance(0.3)
+    ends = []
+    for dataset, is_one_side in ((ds, many), (target, not many)):
+        key = dataset.get("primary_key")
+        if key and is_one_side:
+            if key[0] not in dataset["_plain"]:
+                return None
+            ends.append(key[0])
+        elif dataset["_plain"]:
+            ends.append(rnd.pick(dataset["_plain"]))
+        else:
+            return None
+    rel = {"name": f"{ds['name']}_to_{target['name']}", "from": ds["name"],
+           "to": target["name"], "from_columns": [ends[0]], "to_columns": [ends[1]]}
+    if many:
+        rel["cardinality"] = "OneToMany"
+    return rel
+
+
+def _reference(rnd, ds):
+    """What a dataset-scoped metric may aggregate: a declared field by its name, or
+    a column of the source as `source.column`."""
+    fields = [f["name"] for f in ds.get("fields") or []]
+    if fields and rnd.chance(0.6):
+        return ibis_to_sql.column(rnd.pick(fields))
+    return ibis_to_sql.column(_column(rnd), "source")
+
+
+def _ossie_dataset_metrics(rnd, ds):
     out = []
-    for _ in range(rnd.count(0, 3)):
-        text = _aggregate(rnd, rnd.colname())
-        if text == "_.count()":
-            continue  # COUNT(*) is placeable only in a one-dataset model
-        metric = {"name": names.next("metric"),
-                  "expression": _expression(_sql(text, qualifier=dname))}
+    pool = ["n", "total", "avg_x"]  # shared across datasets: names are per dataset
+    for name in pool[:rnd.count(0, 3)]:
+        reference = _reference(rnd, ds)
+        metric = {"name": name, "expression": _expression(
+            rnd, _sql(_aggregate(rnd, "x"), columns=lambda _name, r=reference: r.copy()))}
         if rnd.chance(0.4):
             metric["description"] = rnd.text()
         if rnd.chance(0.3):
             metric["datatype"] = "Decimal"
+        if rnd.chance(0.2):
+            metric["display_name"] = rnd.text()
+        if rnd.chance(0.2):
+            metric["extended_metadata"] = {"desired_direction": "lower_is_better"}
         out.append(metric)
-    if len(out) >= 2 and rnd.chance(0.5):
-        a, b = out[0]["name"], out[1]["name"]
-        sql = _sql(f"_.{a} / _.{b}", calculated=True, measure_names={a: a, b: b})
-        out.append({"name": names.next("metric"), "expression": _expression(sql)})
+    return out
+
+
+def _ossie_model_metrics(rnd, names, ds):
+    """Model-scoped metrics that read one dataset: over its fields, and over its own
+    metrics through AGG."""
+    out = []
+    fields = [f["name"] for f in ds.get("fields") or []]
+    if fields and rnd.chance(0.4):
+        text = _aggregate(rnd, "x")
+        if text != "_.count()":  # COUNT(*) is placeable only in a one-dataset model
+            reference = ibis_to_sql.column(rnd.pick(fields), ds["name"])
+            out.append({"name": names.next("metric"), "expression": _expression(
+                rnd, _sql(text, columns=lambda _name: reference.copy()))})
+    local = [m["name"] for m in ds.get("metrics") or []]
+    if len(local) >= 2 and rnd.chance(0.5):
+        a, b = (f"AGG({ibis_to_sql.render(ibis_to_sql.column(m, ds['name']))})"
+                for m in local[:2])
+        # AGG is defined by OSSIE_SQL_2026 only, so this one is always the top-level
+        # `sql`.
+        out.append({"name": names.next("metric"), "expression": {"sql": f"{a} / {b}"}})
     return out
 
 
@@ -318,8 +397,7 @@ def assert_bsl_roundtrip(doc):
     # Export lists a join target before the model that joins it, so the second
     # import may order datasets and metrics differently; nothing else changes.
     again = _quiet(convert_bsl_to_ossie, bsl, model_name="generated")
-    assert (by_name_model(canon(load_yaml(again)))
-            == by_name_model(canon(load_yaml(ossie))))
+    assert by_name_model(load_yaml(again)) == by_name_model(load_yaml(ossie))
 
 
 def assert_ossie_roundtrip(model):
@@ -339,13 +417,13 @@ def strip_bsl(model):
 
     def walk(node):
         if isinstance(node, dict):
-            exts = node.get("custom_extensions")
+            exts = node.get("nonportable_extensions")
             if isinstance(exts, list):
                 kept = [e for e in exts if e.get("vendor_name") != VENDOR]
                 if kept:
-                    node["custom_extensions"] = kept
+                    node["nonportable_extensions"] = kept
                 else:
-                    node.pop("custom_extensions")
+                    node.pop("nonportable_extensions")
             for value in node.values():
                 walk(value)
         elif isinstance(node, list):
@@ -364,21 +442,3 @@ def by_name_model(model):
         if key in model:
             model[key] = {item["name"]: item for item in model[key]}
     return model
-
-
-def canon(obj):
-    obj = copy.deepcopy(obj)
-
-    def walk(node):
-        if isinstance(node, dict):
-            for ext in node.get("custom_extensions") or []:
-                if isinstance(ext.get("data"), str):
-                    ext["data"] = json.loads(ext["data"])
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for v in node:
-                walk(v)
-
-    walk(obj)
-    return obj

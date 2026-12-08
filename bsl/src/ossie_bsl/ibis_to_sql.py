@@ -20,7 +20,7 @@
 The reverse of `sql_to_ibis`: a BSL dimension or measure is Ibis deferred text, which
 this module parses with Python's own `ast` (as BSL's `safe_eval` does), checks against
 a closed table of methods and operators, and rebuilds as a sqlglot tree rendered as
-ANSI SQL. Anything outside the table is refused with a reason; the importer then parks
+standard SQL, which the importer labels `ANSI_SQL`. Anything outside the table is refused with a reason; the importer then parks
 the original entry in the dataset stash so it is not lost.
 
 Ibis is never imported. It could compile a deferred expression to SQL, but only
@@ -181,19 +181,21 @@ def parse_ibis(text):
             raise Untranslatable(f"invalid Python syntax: {e.msg}") from None
 
 
-def translate(text, *, qualifier=None, measure_names=None, calculated=False):
-    """Translate one BSL expression to ANSI SQL.
+def translate(text, *, columns=None, measures=None, calculated=False):
+    """Translate one BSL expression to SQL.
 
-    `qualifier` prefixes every column (`orders.amount` for a measure on `orders`).
-    With `calculated`, `_.x` names a measure, not a column: `measure_names` maps each
-    BSL measure name to the Ossie metric name it becomes, and an unknown name is
-    refused.
+    `columns` maps a column name to the sqlglot node that refers to it; the default
+    is the bare column, which is what a field expression wants. A dataset-scoped
+    metric passes a resolver that writes a declared field or `source.column` (see
+    `scoping.DatasetScope`). With `calculated`, `_.x` names a measure, not a column:
+    `measures` maps each measure name to the sqlglot tree of its SQL, which is
+    inlined (an Ossie metric cannot refer to another), and an unknown name is refused.
 
     Returns `(sql, None)`, or `(None, reason)` when the expression is refused.
     """
     try:
         tree = parse_ibis(text)
-        builder = _Builder(qualifier, measure_names or {}, calculated)
+        builder = _Builder(columns or column, measures or {}, calculated)
         node = builder.value(tree.body)
         if not _references_table(node):
             raise Untranslatable("expression references no column")
@@ -240,9 +242,9 @@ def _wrap(node, min_prec):
 
 
 class _Builder:
-    def __init__(self, qualifier, measure_names, calculated):
-        self.qualifier = qualifier
-        self.measure_names = measure_names
+    def __init__(self, columns, measures, calculated):
+        self.columns = columns
+        self.measures = measures
         self.calculated = calculated
         self.in_aggregate = False
 
@@ -264,10 +266,10 @@ class _Builder:
     # -- references ----------------------------------------------------------
     def reference(self, name):
         if self.calculated:
-            if name not in self.measure_names:
+            if name not in self.measures:
                 raise Untranslatable(f"`{name}` is not a measure of this model")
-            return column(self.measure_names[name])
-        return column(name, self.qualifier)
+            return self.measures[name].copy()
+        return self.columns(name)
 
     def visit_Name(self, node):
         if node.id == "ibis":

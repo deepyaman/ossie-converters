@@ -16,12 +16,14 @@
 # under the License.
 
 # A hand-authored Ossie model with no BORING_SEMANTIC_LAYER stash, written the way a
-# person (or another converter) would: a SNOWFLAKE-only field, labels and datatypes,
-# a composite relationship, a single-branch CASE, a temporal datatype with no
-# `dimension` object, a COUNT(*) metric, a metric over metrics, and a metric that
-# aggregates over two datasets.
+# person (or another converter) would: a SNOWFLAKE-only field, labels, display names,
+# datatypes and extended metadata, a renamed column, a single-branch CASE, a temporal
+# datatype with no `dimension` object, dataset-scoped metrics over a field, over a
+# computed field and over a source column, a composite relationship and a one-to-many
+# one, a model-scoped metric over one dataset, one that evaluates dataset-scoped
+# metrics with AGG, and one that aggregates over two datasets.
 
-version: 0.2.0.dev0
+version: 0.3.0.dev0
 name: shop
 description: A small shop
 datasets:
@@ -31,63 +33,99 @@ datasets:
     fields:
       - name: order_id
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: order_id
+          sql: order_id
         label: Order
+        display_name: Order number
         datatype: Integer
+        extended_metadata:
+          default_aggregation: none
       - name: customer_id
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: customer_id
+          sql: customer_id
       - name: region
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: region
+          sql: region
+      - name: country
+        expression:
+          sql: country
       - name: ordered_at
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: ordered_at
+          sql: ordered_at
         datatype: DateTime
+      - name: amount
+        expression:
+          sql: amount
+        datatype: Decimal
+      - name: net_amount
+        expression:
+          sql: amount - discount
+        description: Amount after discount
       - name: size_band
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END
+          sql: CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END
       - name: order_week
         expression:
-          dialects:
+          nonportable_dialects:
             - dialect: SNOWFLAKE
               expression: DATE_TRUNC('week', ordered_at)
         dimension:
           is_time: true
+    metrics:
+      - name: order_count
+        expression:
+          sql: COUNT(*)
+      - name: revenue
+        expression:
+          sql: SUM(amount)
+        display_name: Revenue
+        datatype: Decimal
+        extended_metadata:
+          desired_direction: higher_is_better
+      - name: net_revenue
+        expression:
+          sql: SUM(net_amount)
+      - name: discounts
+        expression:
+          sql: SUM(source.discount)
+        description: Discounts given, from a column that is not a field
   - name: customers
     source: shop.public.customers
     primary_key: [customer_id]
     fields:
       - name: customer_id
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: customer_id
+          sql: id
       - name: email
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: LOWER(email)
+          sql: LOWER(email)
         description: Normalized e-mail address
+    metrics:
+      - name: customer_count
+        expression:
+          sql: COUNT(DISTINCT customer_id)
   - name: regions
     source: regions
     primary_key: [region, country]
     fields:
       - name: region
         expression:
-          dialects:
-            - dialect: ANSI_SQL
-              expression: region
+          sql: region
+      - name: country
+        expression:
+          sql: country
+  - name: order_items
+    source: shop.public.order_items
+    fields:
+      - name: order_id
+        expression:
+          sql: order_id
+      - name: sku
+        expression:
+          sql: sku
+    metrics:
+      - name: units
+        expression:
+          sql: SUM(source.quantity)
 relationships:
   - name: orders_to_customers
     from: orders
@@ -99,25 +137,20 @@ relationships:
     to: regions
     from_columns: [region, country]
     to_columns: [region, country]
+  - name: orders_to_order_items
+    from: orders
+    to: order_items
+    from_columns: [order_id]
+    to_columns: [order_id]
+    cardinality: OneToMany
 metrics:
-  - name: order_count
+  - name: gross_revenue
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: COUNT(*)
-  - name: revenue
-    expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(orders.amount)
+      sql: SUM(orders.amount)
     datatype: Decimal
   - name: revenue_per_order
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: revenue / order_count
+      sql: AGG(orders.revenue) / AGG(orders.order_count)
   - name: revenue_per_customer
     expression:
-      dialects:
-        - dialect: ANSI_SQL
-          expression: SUM(orders.amount) / COUNT(DISTINCT customers.customer_id)
+      sql: SUM(orders.amount) / COUNT(DISTINCT customers.customer_id)

@@ -28,12 +28,12 @@ tests cannot:
 2. Does the translation table mean what Ibis means? Each Ibis expression (the whole
    table in test_ibis_to_sql.py, and every dimension and measure of the fixtures) is
    resolved against a typed table and compiled by Ibis to Postgres SQL, the closest
-   widely available stand-in for ANSI SQL. The result is compared, as a sqlglot tree,
+   widely available stand-in for standard SQL. The result is compared, as a sqlglot tree,
    with the converter's own SQL. Where the two legitimately differ in spelling, a
    named rule in `RULES` rewrites Ibis's form; every rule must fire, so none goes
    stale, and nothing is skipped.
 
-Cross-dataset metrics (checked with BSL 0.3.18 and Ibis 11.0.0): a calculated measure
+Cross-dataset metrics (checked with BSL 0.3.19 and Ibis 11.0.0): a calculated measure
 cannot reference a joined model's measure. `_.revenue / _.customers.n`,
 `_["customers.n"]`, `_.orders.revenue / _.customers.n` and
 `_["orders.revenue"] / _["customers.n"]` all fail at query time with
@@ -87,10 +87,11 @@ FEATURES_TYPES = {
                   "signed_up_at": "timestamp", "segment": "string", "ltv": "float64",
                   "address": "struct<city: string>"},
     "orders": {"order_id": "int64", "customer_id": "int64", "ordered_at": "timestamp",
-               "status": "string", "amount": "float64"},
+               "status": "string", "amount": "float64", "store_key": "int64"},
     "order_lines": {"order_id": "int64", "sku": "string", "quantity": "int64"},
     "dates": {"day": "date"},
     "shipments": {"order_id": "int64", "shipped_at": "timestamp"},
+    "stores": {"id": "int64", "name": "string"},
 }
 
 TPCDS_TYPES = {
@@ -112,9 +113,11 @@ TPCDS_TYPES = {
 
 HAND_AUTHORED_TYPES = {
     "orders": {"order_id": "int64", "customer_id": "int64", "region": "string",
-               "ordered_at": "timestamp", "amount": "float64"},
-    "customers": {"customer_id": "int64", "email": "string"},
-    "regions": {"region": "string"},
+               "country": "string", "ordered_at": "timestamp", "amount": "float64",
+               "discount": "float64"},
+    "customers": {"id": "int64", "email": "string"},
+    "regions": {"region": "string", "country": "string"},
+    "order_items": {"order_id": "int64", "sku": "string", "quantity": "int64"},
 }
 
 # Columns of the translation table in test_ibis_to_sql.py.
@@ -428,8 +431,9 @@ def _endswith(node):
     return None
 
 
-@_rule("float-division", "Ibis always divides as float; SQL `/` on two integers is "
-       "engine-dependent (see README, Notes and limitations)")
+@_rule("float-division", "Ibis always divides as float, which it spells with a cast "
+       "on Postgres; Ossie SQL `/` is true division already (core-spec, Numeric "
+       "Semantics)")
 def _division(node):
     if isinstance(node, exp.Div) and isinstance(node.this, exp.Cast) and \
             node.this.to.this == exp.DataType.Type.DOUBLE:

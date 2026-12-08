@@ -18,13 +18,13 @@
 """Shared helpers for the Apache Ossie <-> Boring Semantic Layer converters.
 
 Both directions are pure offline YAML transforms. The cross-cutting concerns live
-here: version constants, the dialect preference order, the `custom_extensions` stash
+here: version constants, the dialect preference order, the `nonportable_extensions` stash
 protocol, YAML 1.2 load/dump, and splitting a dataset `source` into the `database` +
 `table` pair a Boring Semantic Layer model uses.
 """
 
 import datetime
-import json
+import math
 import re
 import warnings
 
@@ -35,9 +35,9 @@ import yaml
 # NOTE: this is an exact-match check (see convert_ossie_to_bsl). The converter has no
 # `apache-ossie` package dependency, so nothing updates this automatically -- it MUST
 # be bumped in lockstep with the `version` in `core-spec/` whenever the spec moves.
-OSSIE_VERSION = "0.2.0.dev0"
+OSSIE_VERSION = "0.3.0.dev0"
 
-# Vendor id used for the `custom_extensions` stash.
+# Vendor id used for the `nonportable_extensions` stash.
 VENDOR = "BORING_SEMANTIC_LAYER"
 
 # Key under a dimension's or measure's free-form `metadata` that carries the Ossie-only
@@ -49,18 +49,26 @@ METADATA_KEY = "ossie"
 # given. A BSL file has no model name of its own.
 DEFAULT_MODEL_NAME = "bsl_model"
 
-# Boring Semantic Layer expressions are Ibis deferred text, not SQL, so there is no
-# BSL entry in the Ossie dialect enum (a closed list). Import emits ANSI_SQL.
-DIALECT_ANSI = "ANSI_SQL"
-# Ossie's own portable SQL expression language; ANSI-compatible, so the next choice.
+# Ossie's portable SQL expression language: the dialect of an expression's top-level
+# `sql`, which export reads first.
 DIALECT_OSSIE_SQL = "OSSIE_SQL_2026"
+# The token for standard SQL. Boring Semantic Layer expressions are Ibis deferred text,
+# not SQL, so import translates them and labels the result ANSI_SQL in
+# `nonportable_dialects`, as the other importers in this repository do (Solid, Cube,
+# Omni, Snowflake): several exporters here read only the dialect entries.
+DIALECT_ANSI = "ANSI_SQL"
+
+# The qualifier a dataset-scoped metric puts on a column of its dataset's `source`
+# (`source.amount`); an unqualified name there is a declared field (core-spec, Metric
+# Scoping). Matched case-insensitively.
+SOURCE_QUALIFIER = "source"
 
 # Ossie dialects export can parse, mapped to the sqlglot reader for each (None is
-# sqlglot's default dialect). MDX, TABLEAU, MAQL, DAX, SIGMA and THOUGHTSPOT are
-# calculation or query languages rather than SQL, so they are never translated.
+# sqlglot's default dialect). `dialect` is an open string; any other value (MDX, DAX,
+# TABLEAU, ...) is opaque and never translated.
 READABLE_DIALECTS = {
-    DIALECT_ANSI: None,
     DIALECT_OSSIE_SQL: None,
+    DIALECT_ANSI: None,
     "SNOWFLAKE": "snowflake",
     "DATABRICKS": "databricks",
     "BIGQUERY": "bigquery",
@@ -171,37 +179,44 @@ def is_simple_identifier(name):
     return isinstance(name, str) and bool(_IDENTIFIER_RE.match(name))
 
 
+def _extensions(obj):
+    exts = (obj or {}).get("nonportable_extensions") or []
+    if not isinstance(exts, list):
+        raise ConversionError("nonportable_extensions must be a list")
+    return exts
+
+
 def read_stash(obj):
     """Return the BORING_SEMANTIC_LAYER stash dict on an Ossie object, or {} if absent.
 
     The `_v` version marker is stripped from the returned dict.
     """
-    for ext in (obj or {}).get("custom_extensions") or []:
+    for ext in _extensions(obj):
         if isinstance(ext, dict) and ext.get("vendor_name") == VENDOR:
-            try:
-                data = json.loads(ext.get("data") or "{}")
-            except json.JSONDecodeError as e:
-                raise ConversionError(
-                    f"{VENDOR} custom_extensions data is not valid JSON: {e}") from e
+            data = ext.get("data")
             if not isinstance(data, dict):
                 raise ConversionError(
-                    f"{VENDOR} custom_extensions data must be a JSON object")
+                    f"{VENDOR} nonportable_extensions data must be an object")
+            data = dict(data)
             data.pop("_v", None)
             return data
     return {}
 
 
 def json_safe(value):
-    """Coerce YAML scalars JSON cannot hold into strings, recursively.
+    """Coerce YAML scalars a `nonportable_extensions` payload cannot hold into
+    strings, recursively.
 
-    The stash is a JSON blob, and PyYAML resolves an unquoted `2022-01-01` to a
-    `datetime.date`, which `json.dumps` refuses. Dates become ISO strings.
+    `data` must be representable as JSON: the validator rejects a date, a timestamp
+    or a non-finite float under it, and PyYAML resolves an unquoted `2022-01-01` to a
+    `datetime.date` and `.nan` to a float. Dates become ISO strings, non-finite floats
+    their YAML spelling.
     """
     if isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
         return value.isoformat()
-    if isinstance(value, list):
-        return [json_safe(v) for v in value]
-    if isinstance(value, tuple):
+    if isinstance(value, float) and not math.isfinite(value):
+        return ".nan" if math.isnan(value) else (".inf" if value > 0 else "-.inf")
+    if isinstance(value, (list, tuple)):
         return [json_safe(v) for v in value]
     if isinstance(value, dict):
         return {str(k): json_safe(v) for k, v in value.items()}
@@ -209,7 +224,7 @@ def json_safe(value):
 
 
 def write_stash(obj, data):
-    """Attach a BORING_SEMANTIC_LAYER `custom_extensions` entry holding `data`.
+    """Attach a BORING_SEMANTIC_LAYER `nonportable_extensions` entry holding `data`.
 
     No-op when `data` is empty, so hand-authored Ossie stays clean. Replaces an
     existing BORING_SEMANTIC_LAYER entry if one is already present.
@@ -218,42 +233,62 @@ def write_stash(obj, data):
         return
     payload = {"_v": STASH_VERSION}
     payload.update(json_safe(data))
-    blob = json.dumps(payload)
-    exts = obj.setdefault("custom_extensions", [])
+    exts = obj.setdefault("nonportable_extensions", [])
     for ext in exts:
         if ext.get("vendor_name") == VENDOR:
-            ext["data"] = blob
+            ext["data"] = payload
             return
-    exts.append({"vendor_name": VENDOR, "data": blob})
+    exts.append({"vendor_name": VENDOR, "data": payload})
 
 
 def foreign_vendor_extensions(obj):
-    """Return the non-BORING_SEMANTIC_LAYER custom_extensions on an Ossie object."""
+    """Return the non-BORING_SEMANTIC_LAYER nonportable_extensions on an Ossie object."""
     return [
         ext
-        for ext in (obj or {}).get("custom_extensions") or []
+        for ext in _extensions(obj)
         if not (isinstance(ext, dict) and ext.get("vendor_name") == VENDOR)
     ]
+
+
+def expression_of(sql):
+    """The Ossie expression object import writes: one ANSI_SQL dialect entry."""
+    return {"nonportable_dialects": [{"dialect": DIALECT_ANSI, "expression": sql}]}
 
 
 def pick_expression(ossie_expression):
     """Choose the SQL to translate for an Ossie expression. Returns (sql, dialect).
 
-    Preference order: ANSI_SQL, then OSSIE_SQL_2026, then the first dialect on offer
-    that sqlglot can read (SNOWFLAKE, DATABRICKS, BIGQUERY). `(None, None)` means
+    The top-level `sql` (OSSIE_SQL_2026) is authoritative when present. Otherwise the
+    `nonportable_dialects` are searched: OSSIE_SQL_2026, then ANSI_SQL, then the first
+    entry sqlglot can read (SNOWFLAKE, DATABRICKS, BIGQUERY). `(None, None)` means
     nothing translatable was found.
     """
+    expression = ossie_expression or {}
+    if expression.get("sql") is not None:
+        return _checked_expression(expression["sql"]), DIALECT_OSSIE_SQL
     dialects = [(d.get("dialect"), d.get("expression"))
-                for d in (ossie_expression or {}).get("dialects") or []
+                for d in expression.get("nonportable_dialects") or []
                 if isinstance(d, dict) and d.get("expression") is not None]
     by_dialect = dict(dialects)
-    for candidate in (DIALECT_ANSI, DIALECT_OSSIE_SQL):
+    for candidate in (DIALECT_OSSIE_SQL, DIALECT_ANSI):
         if candidate in by_dialect:
             return _checked_expression(by_dialect[candidate]), candidate
     for dialect, expr in dialects:
         if dialect in READABLE_DIALECTS:
             return _checked_expression(expr), dialect
     return None, None
+
+
+def is_plain(ossie_expression):
+    """True when an expression is what `expression_of` writes: a single ANSI_SQL
+    entry. Any other shape (a top-level `sql`, another dialect, several dialects)
+    carries something a BSL expression cannot, so export keeps it verbatim."""
+    if not isinstance(ossie_expression, dict) or set(ossie_expression) != {
+            "nonportable_dialects"}:
+        return False
+    entries = ossie_expression["nonportable_dialects"]
+    return (isinstance(entries, list) and len(entries) == 1
+            and isinstance(entries[0], dict) and entries[0].get("dialect") == DIALECT_ANSI)
 
 
 def _checked_expression(expr):

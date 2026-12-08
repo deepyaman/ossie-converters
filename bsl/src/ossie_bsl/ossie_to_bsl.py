@@ -19,13 +19,17 @@
 
 Each dataset becomes a BSL model, ordered so every join target precedes the model
 that joins it (BSL applies joins in file order, so a nested join only resolves
-against a model that was already joined). Fields become dimensions; a metric over one
-dataset becomes a measure on that model, and a metric over other metrics becomes a
-calculated measure; a relationship becomes a join declared on its `from` dataset.
-Expressions are translated to Ibis deferred text by `sql_to_ibis`.
+against a model that was already joined). Fields become dimensions and a dataset's
+own metrics become measures on its model. A model-scoped metric that reads one
+dataset becomes a measure on that model too, and one that only evaluates a dataset's
+metrics with `AGG(dataset.metric)` becomes a calculated measure; a relationship
+becomes a join declared on its `from` dataset, typed by its cardinality. Expressions
+are translated to Ibis deferred text by `sql_to_ibis`, after `scoping.DatasetScope`
+has resolved the field names a metric uses to the table columns a BSL measure reads.
 
-Ossie attributes BSL has no key for (label, datatype, ai_context, the original
-expression when the translation does not reproduce it) travel in each entry's
+Ossie attributes BSL has no key for (label, display_name, datatype, ai_context,
+extended_metadata, the original expression when the translation does not reproduce
+it, and the fact that a metric was model-scoped) travel in each entry's
 `metadata.ossie`; the BORING_SEMANTIC_LAYER stash written by import is replayed.
 Anything else that cannot be represented is dropped with a warning.
 """
@@ -36,12 +40,13 @@ from sqlglot import exp
 
 from . import ibis_to_sql, sql_to_ibis
 from ._common import (
-    DIALECT_ANSI,
+    DIALECT_OSSIE_SQL,
     METADATA_KEY,
     OSSIE_VERSION,
     ConversionError,
     dump_yaml,
     foreign_vendor_extensions,
+    is_plain,
     is_query_source,
     load_yaml,
     pick_expression,
@@ -50,6 +55,15 @@ from ._common import (
     split_source,
     warn,
 )
+from .scoping import DatasetScope
+
+# `metadata.ossie.scope` on a measure written from a model-scoped metric, so import
+# puts it back at the model root.
+SCOPE_MODEL = "model"
+
+# Ossie relationship `cardinality` -> BSL join `type` on the `from` model. BSL has no
+# one-to-one join; `one` is the nearest (each `from` row matches at most one `to` row).
+JOIN_TYPES = {"ManyToOne": "one", "OneToOne": "one", "OneToMany": "many"}
 
 
 def convert_ossie_to_bsl(ossie_yaml_str):
@@ -91,6 +105,8 @@ class _Exporter:
                     "a dataset named 'profile' collides with the Boring Semantic Layer "
                     "top-level profile key")
             self.datasets[name] = ds
+        self.scopes = {name: DatasetScope(name, ds.get("fields") or [])
+                       for name, ds in self.datasets.items()}
         self.out = {name: {} for name in self.datasets}
         # Model names in the order they are emitted, filled by _order().
         self.order = []
@@ -121,7 +137,7 @@ class _Exporter:
         if model.get("ai_context"):
             warn("model", "ai_context dropped")
         for ext in foreign_vendor_extensions(model):
-            warn("model", f"{ext.get('vendor_name')} custom_extensions dropped")
+            warn("model", f"{ext.get('vendor_name')} nonportable_extensions dropped")
 
     # -- datasets and fields -------------------------------------------------
     def _convert_dataset(self, name, ds):
@@ -150,7 +166,7 @@ class _Exporter:
         if ds.get("ai_context"):
             warn(scope, "ai_context dropped")
         for ext in foreign_vendor_extensions(ds):
-            warn(scope, f"{ext.get('vendor_name')} custom_extensions dropped")
+            warn(scope, f"{ext.get('vendor_name')} nonportable_extensions dropped")
         if ds.get("unique_keys"):
             warn(scope, "unique_keys dropped (Boring Semantic Layer has no unique keys)")
 
@@ -158,6 +174,9 @@ class _Exporter:
         dims = {}
         for field in ds.get("fields") or []:
             fname = require_str(field, "name", f"{scope} field")
+            if read_stash(field).get("column_only") and self.scopes[name].column_of(fname):
+                # A join key import declared as a field; BSL reads the column itself.
+                continue
             dim = self._convert_field(name, field, is_entity=(fname == entity))
             if dim is not None:
                 dims[fname] = dim
@@ -165,23 +184,19 @@ class _Exporter:
             out["dimensions"] = dims
 
     def _entity_field(self, name, ds):
-        """The field a single-column primary key marks `is_entity`, or None."""
+        """The field a single-field primary key marks `is_entity`, or None."""
         pk = ds.get("primary_key")
         if not pk:
             return None
         scope = f"dataset '{name}'"
         if len(pk) != 1:
-            warn(scope, f"composite primary_key {pk} dropped (is_entity marks one column)")
+            warn(scope, f"composite primary_key {pk} dropped (is_entity marks one "
+                 "dimension)")
             return None
         for field in ds.get("fields") or []:
-            sql, dialect = pick_expression(field.get("expression"))
-            if sql is None:
-                continue
-            tree = _parse(sql, dialect)
-            if (isinstance(tree, exp.Column) and tree.name == pk[0]
-                    and tree.table in ("", name)):
-                return field.get("name")
-        warn(scope, f"primary_key {pk} matches no field over that column; dropped")
+            if field.get("name") == pk[0] and not read_stash(field).get("column_only"):
+                return pk[0]
+        warn(scope, f"primary_key {pk} names no field that becomes a dimension; dropped")
         return None
 
     def _convert_field(self, dataset, field, *, is_entity):
@@ -220,67 +235,85 @@ class _Exporter:
         for key in ("smallest_time_grain", "derived_dimensions"):
             if key in stash:
                 entry[key] = stash[key]
-        for key in ("label", "datatype", "ai_context"):
+        for key in ("label", "display_name", "datatype", "ai_context",
+                    "extended_metadata"):
             if field.get(key) is not None:
                 ossie[key] = copy.deepcopy(field[key])
-        self._ossie_metadata(ossie, field, expression, sql, dialect, back)
+        self._ossie_metadata(ossie, field, expression, sql, back)
         return _finish_entry(entry, stash, ossie)
 
     @staticmethod
-    def _ossie_metadata(ossie, obj, expression, sql, dialect, back):
+    def _ossie_metadata(ossie, obj, expression, sql, back):
         foreign = foreign_vendor_extensions(obj)
         if foreign:
-            ossie["custom_extensions"] = copy.deepcopy(foreign)
-        # The translation is lossy in spelling (EXTRACT vs YEAR, || vs +, quoting) and
-        # drops every dialect but one, so the original travels whenever re-translating
-        # the BSL text would not reproduce it.
-        dialects = expression.get("dialects") or []
-        if back != sql or dialect != DIALECT_ANSI or len(dialects) != 1:
+            ossie["nonportable_extensions"] = copy.deepcopy(foreign)
+        # The translation is lossy in spelling (EXTRACT vs YEAR, || vs +, quoting, a
+        # field reference replaced by its expression) and keeps one dialect, which
+        # import labels ANSI_SQL, so the original travels whenever re-translating
+        # the BSL text would not reproduce it: a top-level `sql`, another dialect,
+        # or several.
+        if back != sql or not is_plain(expression):
             ossie["expression"] = copy.deepcopy(expression)
 
     # -- metrics -------------------------------------------------------------
     def _convert_metrics(self):
-        metrics = self.model.get("metrics") or []
-        names = {require_str(m, "name", "metric") for m in metrics}
-        # metric name -> (model, BSL measure name), for the measures placed so far.
-        self.placed = {}
-        calculated = []
-        for metric in metrics:
-            plan = self._place_metric(metric, names)
-            if plan is None:
-                continue
-            if plan[0] == "calculated":
-                calculated.append((metric, plan[1]))
-            else:
-                self._emit_measure(metric, plan[1])
-        # A calculated measure may reference another; place them until none is left
-        # that resolves.
-        pending = calculated
-        while pending:
-            remaining = []
-            for metric, refs in pending:
-                owners = {self.placed[r][0] for r in refs if r in self.placed}
-                if all(r in self.placed for r in refs) and len(owners) == 1:
-                    self._emit_measure(metric, owners.pop(), calculated=True)
-                else:
-                    remaining.append((metric, refs))
-            if len(remaining) == len(pending):
-                for metric, refs in remaining:
-                    owners = {self.placed[r][0] for r in refs if r in self.placed}
-                    reason = ("references metrics on more than one model"
-                              if len(owners) > 1 else
-                              "references a metric that was not exported")
-                    warn(f"metric '{metric['name']}'",
-                         f"calculated measure {reason}; dropped")
-                break
-            pending = remaining
+        # Per model: Ossie metric name -> BSL measure name, and BSL measure name ->
+        # the dataset-scoped SQL import would read it as.
+        self.placed = {name: {} for name in self.datasets}
+        self.sqls = {name: {} for name in self.datasets}
+        for name, ds in self.datasets.items():
+            self._convert_dataset_metrics(name, ds.get("metrics") or [])
+        model_metrics = self.model.get("metrics") or []
+        for metric in model_metrics:
+            name = require_str(metric, "name", "metric")
+            plan = self._place_model_metric(metric)
+            if plan is not None:
+                self._emit_measure(metric, *plan, model_scoped=True)
 
-    def _place_metric(self, metric, metric_names):
-        """Decide where a metric goes: ("measure", model) or ("calculated", refs), or
+    def _convert_dataset_metrics(self, owner, metrics):
+        # A calculated measure is replayed only against the measures it names, so
+        # the plain ones are written first.
+        replays = []
+        for metric in metrics:
+            name = require_str(metric, "name", f"dataset '{owner}' metric")
+            scope = f"{owner}.{name}"
+            stash = read_stash(metric)
+            sql, dialect = pick_expression(metric.get("expression"))
+            if sql is None:
+                warn(scope, "no SQL dialect this converter reads; metric dropped")
+                continue
+            text, why = self.scopes[owner].metric_to_ibis(sql, dialect)
+            if why is not None:
+                reason = ("window function has no Boring Semantic Layer measure"
+                          if _has_window(sql, dialect) else
+                          f"expression not translated ({why})")
+                warn(scope, f"{reason}; metric dropped")
+                continue
+            if stash.get("calculated") and isinstance(stash.get("expr"), str):
+                replays.append((metric, text))
+            else:
+                self._emit_measure(metric, owner, text, False)
+        while replays:
+            waiting = []
+            for metric, text in replays:
+                back = self.scopes[owner].metric_to_sql(text)[0]
+                inlined = _calculated_sql(read_stash(metric)["expr"], self.sqls[owner])
+                if inlined is not None and inlined == back:
+                    self._emit_measure(metric, owner, text, True)
+                else:
+                    waiting.append((metric, text))
+            if len(waiting) == len(replays):
+                # No longer what import read: the metric or a measure it named has
+                # changed, so it is written as an ordinary measure.
+                for metric, text in waiting:
+                    self._emit_measure(metric, owner, text, False)
+                break
+            replays = waiting
+
+    def _place_model_metric(self, metric):
+        """Decide where a model-scoped metric goes: (model, Ibis text, calculated), or
         None (warned and dropped)."""
-        name = metric["name"]
-        scope = f"metric '{name}'"
-        stash = read_stash(metric)
+        scope = f"metric '{metric['name']}'"
         sql, dialect = pick_expression(metric.get("expression"))
         if sql is None:
             warn(scope, "no SQL dialect this converter reads; dropped")
@@ -293,76 +326,83 @@ class _Exporter:
         if tree.find(exp.Window):
             warn(scope, "window function has no Boring Semantic Layer measure; dropped")
             return None
-        columns = list(tree.find_all(exp.Column))
-        qualifiers = {c.table for c in columns if c.table}
-        bare = {c.name for c in columns if not c.table and not isinstance(c.this, exp.Star)}
-        if bare and bare <= metric_names and not qualifiers:
-            return ("calculated", sorted(bare))
-        if stash.get("calculated"):
-            warn(scope, "calculated measure references non-metric columns; dropped")
+        columns = [c for c in tree.find_all(exp.Column) if not isinstance(c.this, exp.Star)]
+        qualifiers = {c.table for c in columns}
+        if "" in qualifiers:
+            warn(scope, "a model-scoped metric names fields as dataset.field; "
+                 f"'{next(c.name for c in columns if not c.table)}' has no dataset; dropped")
             return None
         if len(qualifiers) > 1:
-            warn(scope, f"aggregates over several datasets ({', '.join(sorted(qualifiers))}); "
+            warn(scope, f"reads several datasets ({', '.join(sorted(qualifiers))}); "
                  "a Boring Semantic Layer measure reads one model; dropped")
-            return None
-        if bare & metric_names:
-            warn(scope, "mixes metric references and columns; dropped")
             return None
         if qualifiers:
             (owner,) = qualifiers
-            if owner not in self.datasets:
-                warn(scope, f"references unknown dataset '{owner}'; dropped")
-                return None
-            return ("measure", owner)
-        owner = stash.get("model")
-        if owner in self.datasets:
-            return ("measure", owner)
-        if len(self.datasets) == 1:
-            return ("measure", next(iter(self.datasets)))
-        warn(scope, "unqualified columns or COUNT(*) in a model with several datasets: "
-             "no dataset to place it on; dropped")
-        return None
-
-    def _emit_measure(self, metric, owner, calculated=False):
-        name = metric["name"]
-        scope = f"metric '{name}'"
-        stash = read_stash(metric)
-        expression = metric.get("expression")
-        sql, dialect = pick_expression(expression)
-        measure_name = stash.get("measure_name") or name
-        out = self.out[owner]
-        section = "calculated_measures" if calculated else "measures"
-        taken = set(out.get("measures") or {}) | set(out.get("calculated_measures") or {})
-        if measure_name in taken:
-            measure_name = name
-        if measure_name in taken:
-            warn(scope, f"name collides with another measure on '{owner}'; dropped")
-            return
-        if calculated:
-            names = {m: n for m, (o, n) in self.placed.items() if o == owner}
-            text, why = sql_to_ibis.translate(sql, dialect, names=names, calculated=True)
-            back = ibis_to_sql.translate(
-                text, calculated=True,
-                measure_names={n: m for m, n in names.items()})[0] if text else None
+        elif len(self.datasets) == 1:
+            owner = next(iter(self.datasets))
         else:
-            text, why = sql_to_ibis.translate(sql, dialect, strip_table=owner)
-            back = ibis_to_sql.translate(text, qualifier=owner)[0] if text else None
+            warn(scope, "COUNT(*) in a model with several datasets: no dataset to "
+                 "place it on; dropped")
+            return None
+        if owner not in self.datasets:
+            warn(scope, f"references unknown dataset '{owner}'; dropped")
+            return None
+        calculated = tree.find(exp.Agg) is not None
+        if calculated and dialect != DIALECT_OSSIE_SQL:
+            warn(scope, f"AGG(dataset.metric) is {DIALECT_OSSIE_SQL} syntax, which a "
+                 f"{dialect} expression cannot use; dropped")
+            return None
+        if calculated:
+            text, why = self.scopes[owner].calculated_to_ibis(
+                sql, dialect, self.placed[owner])
+        else:
+            text, why = self.scopes[owner].metric_to_ibis(
+                sql, dialect, model_scoped=bool(qualifiers))
         if why is not None:
             warn(scope, f"expression not translated ({why}); dropped")
+            return None
+        return owner, text, calculated
+
+    def _emit_measure(self, metric, owner, text, calculated, model_scoped=False):
+        name = metric["name"]
+        scope = f"metric '{name}'" if model_scoped else f"{owner}.{name}"
+        stash = read_stash(metric)
+        expression = metric.get("expression")
+        sql, _dialect = pick_expression(expression)
+        out = self.out[owner]
+        taken = (set(out.get("dimensions") or {}) | set(out.get("measures") or {})
+                 | set(out.get("calculated_measures") or {}))
+        if name in taken:
+            warn(scope, f"name is already used on model '{owner}'; dropped")
             return
-        text = _stashed_text(stash, text, back, **(
-            {"calculated": True, "measure_names": {n: m for m, n in names.items()}}
-            if calculated else {"qualifier": owner}))
+        if calculated and not model_scoped:
+            original = stash["expr"]
+            back = _calculated_sql(original, self.sqls[owner])
+            text = original
+        elif calculated:
+            back = _calculated_sql(text, self.sqls[owner])
+        else:
+            back = self.scopes[owner].metric_to_sql(text)[0]
+            original = stash.get("expr")
+            if (isinstance(original, str) and not stash.get("calculated")
+                    and self.scopes[owner].metric_to_sql(original)[0] == back):
+                text = original
         entry = {"expr": text}
         if metric.get("description") is not None:
             entry["description"] = metric["description"]
         ossie = {}
-        for key in ("datatype", "ai_context"):
+        for key in ("display_name", "datatype", "ai_context", "extended_metadata"):
             if metric.get(key) is not None:
                 ossie[key] = copy.deepcopy(metric[key])
-        self._ossie_metadata(ossie, metric, expression, sql, dialect, back)
-        out.setdefault(section, {})[measure_name] = _finish_entry(entry, stash, ossie)
-        self.placed[name] = (owner, measure_name)
+        self._ossie_metadata(ossie, metric, expression, sql, back)
+        if model_scoped:
+            ossie["scope"] = SCOPE_MODEL
+            ossie["expression"] = copy.deepcopy(expression)
+        section = "calculated_measures" if calculated else "measures"
+        out.setdefault(section, {})[name] = _finish_entry(entry, stash, ossie)
+        self.placed[owner][name] = name
+        if back is not None:
+            self.sqls[owner][name] = back
 
     # -- relationships -------------------------------------------------------
     def _convert_relationships(self):
@@ -379,7 +419,7 @@ class _Exporter:
             if rel.get("ai_context"):
                 warn(scope, "ai_context dropped")
             for ext in foreign_vendor_extensions(rel):
-                warn(scope, f"{ext.get('vendor_name')} custom_extensions dropped")
+                warn(scope, f"{ext.get('vendor_name')} nonportable_extensions dropped")
             if len(from_cols) != 1 or len(to_cols) != 1:
                 warn(scope, "multi-column join keys have no Boring Semantic Layer form "
                      "(left_on/right_on name one column); dropped")
@@ -388,13 +428,23 @@ class _Exporter:
                 warn(scope, "self-join dropped (Boring Semantic Layer YAML does not "
                      "support joining a model to itself)")
                 continue
+            left = self._key_column(scope, src, from_cols[0])
+            right = self._key_column(scope, dst, to_cols[0])
+            if left is None or right is None:
+                continue
+            cardinality = rel.get("cardinality", "ManyToOne")
+            if cardinality not in JOIN_TYPES:
+                raise ConversionError(f"{scope}: unknown cardinality {cardinality!r}")
+            if cardinality == "OneToOne":
+                warn(scope, "cardinality OneToOne written as a `type: one` join (Boring "
+                     "Semantic Layer has no one-to-one join); import reads it back as "
+                     "ManyToOne")
             stash = read_stash(rel)
-            many = stash.get("type") == "many" and stash.get("declared_on") == dst
-            declaring, target = (dst, src) if many else (src, dst)
+            declaring, target = src, dst
             join = {"model": target}
-            if "type" not in stash or stash["type"] is not None:
-                join["type"] = "many" if many else "one"
-            left, right = (to_cols[0], from_cols[0]) if many else (from_cols[0], to_cols[0])
+            # An absent `type` means `one` to BSL; import notes when it was absent.
+            if JOIN_TYPES[cardinality] != "one" or stash.get("type", "one") is not None:
+                join["type"] = JOIN_TYPES[cardinality]
             join["left_on"], join["right_on"] = left, right
             if "how" in stash:
                 join["how"] = stash["how"]
@@ -410,6 +460,18 @@ class _Exporter:
                      f"import names it '{expected}')")
             edges.append((target, declaring))
         return edges
+
+    def _key_column(self, scope, dataset, field):
+        """The table column a relationship's field is, or None (warned): a BSL join
+        key is a column of the model's table."""
+        if field not in self.scopes[dataset].trees:
+            raise ConversionError(
+                f"{scope}: '{field}' is not a declared field of dataset '{dataset}'")
+        column = self.scopes[dataset].column_of(field)
+        if column is None:
+            warn(scope, f"field '{dataset}.{field}' is computed; a Boring Semantic "
+                 "Layer join key is a table column; dropped")
+        return column
 
     # -- parked entries and ordering -----------------------------------------
     def _restore_parked(self):
@@ -463,17 +525,22 @@ def _is_time(dimension, datatype):
     return datatype in TEMPORAL_DATATYPES
 
 
-def _parse(sql, dialect):
+def _has_window(sql, dialect):
     try:
-        return sql_to_ibis.parse_sql(sql, dialect)
+        return sql_to_ibis.parse_sql(sql, dialect).find(exp.Window) is not None
     except sql_to_ibis.Untranslatable:
-        return None
+        return False
 
 
-def _stashed_text(stash, text, back, **context):
+def _calculated_sql(text, sqls):
+    """The dataset-scoped SQL import reads a calculated measure as, or None."""
+    return DatasetScope.calculated_to_sql(text, sqls)[0]
+
+
+def _stashed_text(stash, text, back):
     """The BSL text import read, when it still means what `text` means."""
     original = stash.get("expr")
-    if isinstance(original, str) and ibis_to_sql.translate(original, **context)[0] == back:
+    if isinstance(original, str) and ibis_to_sql.translate(original)[0] == back:
         return original
     return text
 

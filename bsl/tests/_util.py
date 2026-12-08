@@ -17,8 +17,6 @@
 
 """Shared test helpers: fixture loading and structural normalization."""
 
-import copy
-import json
 import pathlib
 
 from ossie_bsl._common import VENDOR, load_yaml  # src is on sys.path via conftest.py
@@ -44,40 +42,22 @@ def by_name(items):
 
 
 def expr_of(item, dialect="ANSI_SQL"):
-    """The expression string of an Ossie field or metric in a given dialect."""
-    for entry in item["expression"]["dialects"]:
+    """The expression string of an Ossie field or metric in a given dialect; None is
+    its portable top-level `sql`."""
+    expression = item["expression"]
+    if dialect is None:
+        return expression["sql"]
+    for entry in expression.get("nonportable_dialects") or []:
         if entry["dialect"] == dialect:
             return entry["expression"]
     raise AssertionError(f"{item['name']} has no {dialect} expression")
 
 
 def stash_of(item, vendor=VENDOR):
-    """The parsed vendor stash on an Ossie object, or {} when absent."""
-    for ext in item.get("custom_extensions") or []:
+    """The vendor stash on an Ossie object, or {} when absent."""
+    for ext in item.get("nonportable_extensions") or []:
         if ext["vendor_name"] == vendor:
-            data = json.loads(ext["data"])
+            data = dict(ext["data"])
             data.pop("_v", None)
             return data
     return {}
-
-
-def canon(obj):
-    """Deep-copy with every `custom_extensions[].data` JSON string parsed into a
-    dict, so comparisons are insensitive to JSON key order and whitespace."""
-    obj = copy.deepcopy(obj)
-
-    def walk(node):
-        if isinstance(node, dict):
-            for key, value in node.items():
-                if key == "custom_extensions" and isinstance(value, list):
-                    for ext in value:
-                        if isinstance(ext, dict) and isinstance(ext.get("data"), str):
-                            ext["data"] = json.loads(ext["data"])
-                else:
-                    walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(obj)
-    return obj

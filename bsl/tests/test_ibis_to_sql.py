@@ -20,7 +20,7 @@
 import pytest
 import sqlglot
 
-from ossie_bsl.ibis_to_sql import translate
+from ossie_bsl.ibis_to_sql import column, translate
 
 
 def _t(text, **kwargs):
@@ -153,18 +153,26 @@ def test_anything_else_is_refused_with_a_reason(ibis, reason):
     assert reason.lower() in why.lower()
 
 
-def test_a_qualifier_prefixes_every_column():
-    assert _t("(_.a * _.b).sum() / _.count()", qualifier="orders") == (
-        "SUM(orders.a * orders.b) / COUNT(*)", None)
+def test_a_column_resolver_decides_how_each_column_is_written():
+    def columns(name):
+        return column(name, None if name == "a" else "source")
+
+    assert _t("(_.a * _.b).sum() / _.count()", columns=columns) == (
+        "SUM(a * source.b) / COUNT(*)", None)
 
 
-def test_a_calculated_measure_references_measures_by_their_ossie_names():
-    names = {"revenue": "revenue", "n": "orders__n"}
-    assert _t("_.revenue / _.n", calculated=True, measure_names=names) == (
-        "revenue / orders__n", None)
-    sql, why = _t("_.missing / _.n", calculated=True, measure_names=names)
+def test_a_calculated_measure_inlines_the_measures_it_names():
+    measures = {"revenue": sqlglot.parse_one("SUM(source.amount)"),
+                "n": sqlglot.parse_one("COUNT(*)"),
+                "net": sqlglot.parse_one("SUM(a) - SUM(b)")}
+    assert _t("_.revenue / _.n", calculated=True, measures=measures) == (
+        "SUM(source.amount) / COUNT(*)", None)
+    # An inlined measure keeps its own grouping.
+    assert _t("_.revenue / _.net", calculated=True, measures=measures) == (
+        "SUM(source.amount) / (SUM(a) - SUM(b))", None)
+    sql, why = _t("_.missing / _.n", calculated=True, measures=measures)
     assert sql is None and "not a measure" in why
-    sql, why = _t("_.revenue.sum()", calculated=True, measure_names=names)
+    sql, why = _t("_.revenue.sum()", calculated=True, measures=measures)
     assert sql is None and "calculated measure" in why
 
 

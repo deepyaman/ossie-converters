@@ -18,8 +18,9 @@
 """Validation gate for every Ossie document the converter emits.
 
 `assert_ossie_is_valid` runs the apache/ossie repo's own `validation/validate.py`
-over a document: JSON Schema, unique names, relationship references and arity, and
-SQL parseability of every expression. The field-by-field assertions cannot notice a
+over a document: JSON Schema, the JSON-representability of extension data, unique
+names, key and relationship references, metric and field scoping, and the SQL of every
+expression. The field-by-field assertions cannot notice a
 document that is *shaped* wrong; this can.
 
 The validator comes from the `ossie` submodule, which conftest.py requires, and
@@ -63,15 +64,18 @@ def _validator():
     return _MODULE, _SCHEMA
 
 
-def assert_ossie_is_valid(ossie_yaml, label=""):
-    """Fail unless the apache/ossie validator accepts this Ossie document."""
+def assert_ossie_is_valid(ossie_yaml, label="", allow=()):
+    """Fail unless the apache/ossie validator accepts this Ossie document.
+
+    Everything `validate.py` runs on a file counts, warnings included: a warning is a
+    finding about the document, and the converter should not emit one. `allow` names
+    the warnings (by substring) a test expects, for a BSL model that is itself
+    suspicious in the way the validator reports.
+    """
     v, schema = _validator()
     data = yaml.safe_load(ossie_yaml) if isinstance(ossie_yaml, str) else ossie_yaml
-    errors = (v.validate_schema(data, schema)
-              + v.validate_unique_names(data)
-              + v.validate_references(data)
-              + v.validate_relationship_column_arity(data)
-              + v.validate_sql(data))
+    errors = [e for e in v.validate_document(data, schema)
+              if not (isinstance(e, v.ValidationWarning) and any(a in e for a in allow))]
     assert not errors, (
         f"validation/validate.py rejected the Ossie for {label}:\n  "
         + "\n  ".join(str(e) for e in errors))

@@ -21,12 +21,14 @@ import copy
 import warnings
 
 import pytest
+from _ossie_gate import assert_ossie_is_valid
 from _util import TPCDS, load_fixture, parse
 
 from ossie_bsl import ConversionError, convert_ossie_to_bsl
 from ossie_bsl._common import dump_yaml
 
-VERSION = "0.2.0.dev0"
+VERSION = "0.3.0.dev0"
+BSL = "BORING_SEMANTIC_LAYER"
 
 
 def _export(model):
@@ -37,13 +39,26 @@ def _export(model):
     return parse(out), [str(w.message) for w in caught]
 
 
-def _field(name, sql, dialect="ANSI_SQL", **extra):
-    return {"name": name,
-            "expression": {"dialects": [{"dialect": dialect, "expression": sql}]}, **extra}
+def _field(name, sql=None, dialect="ANSI_SQL", **extra):
+    """A field (or metric) with one `nonportable_dialects` entry, as the importers in
+    this repository write it; `dialect=None` gives the portable top-level `sql`. The
+    SQL defaults to the column of the same name."""
+    sql = name if sql is None else sql
+    expression = ({"sql": sql} if dialect is None else
+                  {"nonportable_dialects": [{"dialect": dialect, "expression": sql}]})
+    return {"name": name, "expression": expression, **extra}
 
 
 def _metric(name, sql, **extra):
     return _field(name, sql, **extra)
+
+
+def _ansi(sql):
+    return {"nonportable_dialects": [{"dialect": "ANSI_SQL", "expression": sql}]}
+
+
+def _stashed(**data):
+    return [{"vendor_name": BSL, "data": {"_v": 1, **data}}]
 
 
 def _model(datasets, relationships=(), metrics=()):
@@ -78,9 +93,9 @@ def test_tpcds_export_warns_exactly_for_what_bsl_cannot_hold():
     _, caught = _export(TPCDS.read_text())
     scopes = [m.split("] ")[0] + "]" for m in caught]
     assert sorted(m for m in caught if "metric" in m.split("]")[0]) == sorted([
-        "[metric 'customer_lifetime_value'] aggregates over several datasets "
+        "[metric 'customer_lifetime_value'] reads several datasets "
         "(customer, store_sales); a Boring Semantic Layer measure reads one model; dropped",
-        "[metric 'store_productivity'] aggregates over several datasets "
+        "[metric 'store_productivity'] reads several datasets "
         "(store, store_sales); a Boring Semantic Layer measure reads one model; dropped",
         "[metric 'cumulative_sales'] window function has no Boring Semantic Layer "
         "measure; dropped",
@@ -90,7 +105,7 @@ def test_tpcds_export_warns_exactly_for_what_bsl_cannot_hold():
         "measure; dropped",
     ])
     assert "[dataset 'store_sales'] composite primary_key ['ss_item_sk', " \
-           "'ss_ticket_number'] dropped (is_entity marks one column)" in caught
+           "'ss_ticket_number'] dropped (is_entity marks one dimension)" in caught
     assert scopes.count("[model]") == 4  # description, ai_context, SALESFORCE, DBT
     assert sum("unique_keys dropped" in m for m in caught) == 5
     assert [m for m in caught if "name not kept" in m] == [
@@ -128,8 +143,8 @@ def test_a_query_source_is_an_error(source):
 
 def test_join_targets_precede_the_models_that_join_them():
     model = _model(
-        [_ds("a", _field("b_id", "b_id")), _ds("b", _field("c_id", "c_id")),
-         _ds("c", _field("id", "id"))],
+        [_ds("a", _field("b_id")), _ds("b", _field("b_id"), _field("c_id")),
+         _ds("c", _field("id"))],
         [_rel("a_to_b", "a", "b", ["b_id"], ["b_id"]),
          _rel("b_to_c", "b", "c", ["c_id"], ["id"])])
     out, _ = _export(model)
@@ -137,7 +152,8 @@ def test_join_targets_precede_the_models_that_join_them():
 
 
 def test_a_relationship_cycle_is_an_error():
-    model = _model([_ds("a"), _ds("b")],
+    model = _model([_ds("a", _field("x"), _field("y")),
+                    _ds("b", _field("x"), _field("y"))],
                    [_rel("ab", "a", "b", ["x"], ["x"]), _rel("ba", "b", "a", ["y"], ["y"])])
     with pytest.raises(ConversionError, match="cycle"):
         _export(model)
@@ -148,34 +164,47 @@ def test_a_dataset_named_profile_is_an_error():
         _export(_model([_ds("profile")]))
 
 
-def test_a_single_column_primary_key_marks_its_field_as_entity():
-    out, caught = _export(_model([_ds("m", _field("id", "m.id"), _field("x", "x"),
+def test_a_single_field_primary_key_marks_its_dimension_as_entity():
+    out, caught = _export(_model([_ds("m", _field("id", "m.key"), _field("x"),
                                       primary_key=["id"])]))
-    assert out["m"]["dimensions"]["id"] == {"expr": "_.id", "is_entity": True,
-                                            "metadata": {"ossie": {"expression": {
-                                                "dialects": [{"dialect": "ANSI_SQL",
-                                                              "expression": "m.id"}]}}}}
+    # The key names the field, whatever column it reads.
+    assert out["m"]["dimensions"]["id"] == {
+        "expr": "_.key", "is_entity": True,
+        "metadata": {"ossie": {"expression": _field("id", "m.key")["expression"]}}}
     assert caught == []
 
 
 def test_a_primary_key_without_a_matching_field_is_dropped_with_a_warning():
-    out, caught = _export(_model([_ds("m", _field("x", "x"), primary_key=["id"])]))
-    assert "matches no field" in caught[0]
+    out, caught = _export(_model([_ds("m", _field("x"), primary_key=["id"])]))
+    assert "names no field" in caught[0]
+
+
+def test_a_column_only_field_is_not_a_dimension():
+    key = _field("cid", nonportable_extensions=_stashed(column_only=True))
+    out, caught = _export(_model([_ds("o", _field("x"), key), _ds("c", _field("id"))],
+                                 [_rel("o_to_c", "o", "c", ["cid"], ["id"])]))
+    assert out["o"]["dimensions"] == {"x": "_.x"}
+    assert out["o"]["joins"]["c"]["left_on"] == "cid"
+    assert caught == []
 
 
 # -- fields --------------------------------------------------------------------
 
 def test_ossie_only_field_attributes_travel_in_metadata_ossie():
-    field = _field("d", "d", label="Dee", datatype="Decimal",
+    field = _field("d", label="Dee", display_name="The D", datatype="Decimal",
                    ai_context={"synonyms": ["dee"]},
-                   custom_extensions=[{"vendor_name": "COMMON", "data": "{}"}])
+                   extended_metadata={"hidden": True, "group_labels": ["Things"]},
+                   nonportable_extensions=[{"vendor_name": "COMMON", "data": {"a": 1}}])
     out, caught = _export(_model([_ds("m", field)]))
     assert out["m"]["dimensions"]["d"] == {
         "expr": "_.d",
-        "metadata": {"ossie": {"label": "Dee", "datatype": "Decimal",
+        "metadata": {"ossie": {"label": "Dee", "display_name": "The D",
+                               "datatype": "Decimal",
                                "ai_context": {"synonyms": ["dee"]},
-                               "custom_extensions": [{"vendor_name": "COMMON",
-                                                      "data": "{}"}]}}}
+                               "extended_metadata": {"hidden": True,
+                                                     "group_labels": ["Things"]},
+                               "nonportable_extensions": [{"vendor_name": "COMMON",
+                                                           "data": {"a": 1}}]}}}
     assert caught == []
 
 
@@ -202,12 +231,25 @@ def test_the_effective_time_role_sets_is_time_dimension(extra, is_time, dimensio
         assert ossie["dimension"] == dimension
 
 
-def test_a_non_ansi_expression_is_translated_and_kept_verbatim():
+def test_a_nonportable_dialect_is_translated_and_kept_verbatim():
     out, _ = _export(_model([_ds("m", _field(
         "w", "DATE_TRUNC('week', ts)", dialect="SNOWFLAKE"))]))
     entry = out["m"]["dimensions"]["w"]
     assert entry["expr"] == "_.ts.truncate('W')"
-    assert entry["metadata"]["ossie"]["expression"]["dialects"][0]["dialect"] == "SNOWFLAKE"
+    assert entry["metadata"]["ossie"]["expression"] == {"nonportable_dialects": [
+        {"dialect": "SNOWFLAKE", "expression": "DATE_TRUNC('week', ts)"}]}
+
+
+def test_the_portable_sql_wins_over_the_nonportable_dialects():
+    field = _field("e", "LOWER(email)", dialect=None)
+    field["expression"]["nonportable_dialects"] = [
+        {"dialect": "OSSIE_SQL_2026", "expression": "UPPER(email)"},
+        {"dialect": "SNOWFLAKE", "expression": "LOWER(email)::VARCHAR"}]
+    out, _ = _export(_model([_ds("m", field)]))
+    entry = out["m"]["dimensions"]["e"]
+    assert entry["expr"] == "_.email.lower()"
+    # The other dialects have no BSL slot, so the whole expression travels.
+    assert entry["metadata"]["ossie"]["expression"] == field["expression"]
 
 
 def test_a_canonical_ansi_expression_needs_no_verbatim_copy():
@@ -215,10 +257,18 @@ def test_a_canonical_ansi_expression_needs_no_verbatim_copy():
     assert out["m"]["dimensions"]["e"] == "_.email.lower()"
 
 
+def test_a_portable_sql_expression_is_kept_so_import_can_write_it_back():
+    # Import labels its SQL ANSI_SQL; the top-level `sql` is a different claim.
+    out, _ = _export(_model([_ds("m", _field("e", "LOWER(email)", dialect=None))]))
+    assert out["m"]["dimensions"]["e"] == {
+        "expr": "_.email.lower()",
+        "metadata": {"ossie": {"expression": {"sql": "LOWER(email)"}}}}
+
+
 @pytest.mark.parametrize(
     ("sql", "dialect", "reason"),
     [("x", "MDX", "no SQL dialect"), ("ROW_NUMBER() OVER (ORDER BY x)", "ANSI_SQL", "OVER"),
-     ("other.x", "ANSI_SQL", "another dataset")],
+     ("other.x", None, "another dataset")],
 )
 def test_an_untranslatable_field_is_dropped_with_a_warning(sql, dialect, reason):
     out, caught = _export(_model([_ds("m", _field("d", sql, dialect=dialect))]))
@@ -227,92 +277,239 @@ def test_an_untranslatable_field_is_dropped_with_a_warning(sql, dialect, reason)
 
 
 def test_a_stashed_expression_that_no_longer_matches_is_ignored():
-    stash = '{"_v": 1, "expr": "_.a + 1"}'
-    field = _field("d", "a + 2", custom_extensions=[
-        {"vendor_name": "BORING_SEMANTIC_LAYER", "data": stash}])
+    field = _field("d", "a + 2", nonportable_extensions=_stashed(expr="_.a + 1"))
     out, _ = _export(_model([_ds("m", field)]))
     assert out["m"]["dimensions"]["d"] == "_.a + 2"
 
 
+@pytest.mark.parametrize("data", ['{"_v": 1}', ["a"], None])
+def test_a_stash_that_is_not_an_object_is_an_error(data):
+    field = _field("d", nonportable_extensions=[{"vendor_name": BSL, "data": data}])
+    with pytest.raises(ConversionError, match="data must be an object"):
+        _export(_model([_ds("m", field)]))
+
+
 # -- metrics -------------------------------------------------------------------
 
-def test_a_metric_over_one_dataset_is_a_measure_on_that_model():
-    out, _ = _export(_model([_ds("a"), _ds("b")],
-                            metrics=[_metric("s", "SUM(b.x) / COUNT(b.y)")]))
-    assert out["b"]["measures"] == {"s": "_.x.sum() / _.y.count()"}
+def _orders(*metrics, **extra):
+    return _ds("orders", _field("order_id", "id"), _field("amount"),
+               _field("net", "amount - discount"), metrics=list(metrics), **extra)
 
 
-def test_count_star_goes_to_the_only_dataset_or_the_stashed_model():
+def test_a_dataset_scoped_metric_is_a_measure_on_its_model():
+    out, caught = _export(_model([_orders(
+        _metric("revenue", "SUM(amount)"),
+        _metric("orders_placed", "COUNT(DISTINCT order_id)"),
+        _metric("net_revenue", "SUM(net)"),
+        _metric("discounts", "SUM(source.discount)"),
+        _metric("n", "COUNT(*)"))]))
+    # `amount` passes its column through and `source.discount` is a column, so both
+    # read back as written. A renamed or computed field is replaced by what it
+    # reads, which is not how import would write it, so the original travels.
+    assert out["orders"]["measures"] == {
+        "revenue": "_.amount.sum()",
+        "orders_placed": {"expr": "_.id.nunique()", "metadata": {"ossie": {
+            "expression": _ansi("COUNT(DISTINCT order_id)")}}},
+        "net_revenue": {"expr": "(_.amount - _.discount).sum()", "metadata": {"ossie": {
+            "expression": _ansi("SUM(net)")}}},
+        "discounts": "_.discount.sum()",
+        "n": "_.count()",
+    }
+    assert caught == []
+
+
+def test_two_datasets_can_each_have_a_metric_of_one_name():
+    out, caught = _export(_model([
+        _ds("a", metrics=[_metric("n", "COUNT(*)")]),
+        _ds("b", metrics=[_metric("n", "COUNT(*)")])]))
+    assert out["a"]["measures"] == out["b"]["measures"] == {"n": "_.count()"}
+    assert caught == []
+
+
+def test_ossie_only_metric_attributes_travel_in_metadata_ossie():
+    metric = _metric("revenue", "SUM(amount)", display_name="Revenue",
+                     datatype="Decimal",
+                     extended_metadata={"desired_direction": "higher_is_better"})
+    out, caught = _export(_model([_orders(metric)]))
+    assert out["orders"]["measures"]["revenue"] == {
+        "expr": "_.amount.sum()",
+        "metadata": {"ossie": {"display_name": "Revenue", "datatype": "Decimal",
+                               "extended_metadata": {
+                                   "desired_direction": "higher_is_better"}}}}
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        ("SUM(discount)", "'discount' is not a declared field"),
+        ("SUM(customers.amount)", "neither a declared field nor source.column"),
+        ("AGG(source.revenue)", "AGG(...) evaluates a measure defined elsewhere"),
+        ("SUM(amount) OVER (ORDER BY order_id)", "window function"),
+    ],
+)
+def test_a_dataset_scoped_metric_bsl_cannot_hold_is_dropped(sql, reason):
+    out, caught = _export(_model([_orders(_metric("m", sql))]))
+    assert "measures" not in out["orders"]
+    assert caught[0].startswith("[orders.m] ") and reason in caught[0]
+
+
+def test_a_stashed_calculated_measure_is_replayed_while_it_still_means_the_metric():
+    calc = _metric("aov", "SUM(amount) / COUNT(*)",
+                   nonportable_extensions=_stashed(calculated=True, expr="_.revenue / _.n"))
+    twice = _metric("aov2", "SUM(amount) / COUNT(*) * 2",
+                    nonportable_extensions=_stashed(calculated=True, expr="_.aov * 2"))
+    # Declared before the measures they name, and each other.
+    out, caught = _export(_model([_orders(
+        twice, calc, _metric("revenue", "SUM(amount)"), _metric("n", "COUNT(*)"))]))
+    assert out["orders"]["calculated_measures"] == {
+        "aov": "_.revenue / _.n", "aov2": "_.aov * 2"}
+    assert caught == []
+    # Once `revenue` means something else, the calculated text no longer gives the
+    # metric's SQL, and the metric is written out as a measure of its own.
+    out, _ = _export(_model([_orders(
+        calc, _metric("revenue", "SUM(net)"), _metric("n", "COUNT(*)"))]))
+    assert "calculated_measures" not in out["orders"]
+    assert out["orders"]["measures"]["aov"] == "_.amount.sum() / _.count()"
+
+
+def test_a_model_scoped_metric_over_one_dataset_is_a_measure_marked_as_such():
+    out, caught = _export(_model(
+        [_ds("a", _field("x")), _ds("b", _field("x"), _field("y"))],
+        metrics=[_metric("s", "SUM(b.x) / COUNT(b.y)")]))
+    assert out["b"]["measures"] == {"s": {
+        "expr": "_.x.sum() / _.y.count()",
+        "metadata": {"ossie": {"expression": _ansi("SUM(b.x) / COUNT(b.y)"),
+                               "scope": "model"}}}}
+    assert caught == []
+
+
+def test_a_model_scoped_count_star_goes_to_the_only_dataset():
     out, _ = _export(_model([_ds("a")], metrics=[_metric("n", "COUNT(*)")]))
-    assert out["a"]["measures"] == {"n": "_.count()"}
-    stash = '{"_v": 1, "model": "b"}'
-    out, _ = _export(_model([_ds("a"), _ds("b")], metrics=[_metric(
-        "n", "COUNT(*)",
-        custom_extensions=[{"vendor_name": "BORING_SEMANTIC_LAYER", "data": stash}])]))
-    assert out["b"]["measures"] == {"n": "_.count()"}
+    assert out["a"]["measures"]["n"]["expr"] == "_.count()"
     _, caught = _export(_model([_ds("a"), _ds("b")], metrics=[_metric("n", "COUNT(*)")]))
     assert "no dataset to place it on" in caught[0]
 
 
-def test_a_metric_over_metrics_is_a_calculated_measure_on_their_model():
-    out, caught = _export(_model([_ds("a")], metrics=[
-        _metric("ratio", "rev / n"), _metric("rev", "SUM(a.x)"), _metric("n", "COUNT(*)")]))
-    assert out["a"]["calculated_measures"] == {"ratio": "_.rev / _.n"}
+def test_a_model_scoped_metric_over_dataset_metrics_is_a_calculated_measure():
+    datasets = [_orders(_metric("revenue", "SUM(amount)"), _metric("n", "COUNT(*)"))]
+    sql = "AGG(orders.revenue) / AGG(orders.n)"
+    out, caught = _export(_model(datasets, metrics=[_metric("aov", sql, dialect=None)]))
+    assert out["orders"]["calculated_measures"] == {"aov": {
+        "expr": "_.revenue / _.n",
+        "metadata": {"ossie": {"expression": {"sql": sql}, "scope": "model"}}}}
     assert caught == []
+    # AGG means this only in the portable `sql`; no other dialect defines it.
+    out, caught = _export(_model(datasets, metrics=[_metric("aov", sql)]))
+    assert "calculated_measures" not in out["orders"]
+    assert "AGG(dataset.metric) is OSSIE_SQL_2026 syntax" in caught[0]
 
 
-def test_a_calculated_measure_over_two_models_is_dropped():
-    _, caught = _export(_model([_ds("a"), _ds("b")], metrics=[
-        _metric("ra", "SUM(a.x)"), _metric("rb", "SUM(b.x)"), _metric("r", "ra / rb")]))
-    assert "more than one model" in caught[0]
+@pytest.mark.parametrize(
+    ("sql", "reason"),
+    [
+        ("SUM(a.x) / COUNT(b.x)", "reads several datasets (a, b)"),
+        ("AGG(a.n) / AGG(b.n)", "reads several datasets (a, b)"),
+        ("SUM(x)", "names fields as dataset.field"),
+        ("SUM(a.missing)", "'missing' is not a declared field of dataset 'a'"),
+        ("SUM(z.x)", "unknown dataset 'z'"),
+        ("AGG(a.n) / COUNT(a.x)", "mixes AGG(dataset.metric)"),
+        ("AGG(a.missing)", "was not exported"),
+    ],
+)
+def test_a_model_scoped_metric_bsl_cannot_hold_is_dropped(sql, reason):
+    datasets = [_ds(name, _field("x"), metrics=[_metric("n", "COUNT(*)")])
+                for name in ("a", "b")]
+    out, caught = _export(_model(datasets, metrics=[_metric("m", sql, dialect=None)]))
+    assert all(set(out[name]["measures"]) == {"n"} for name in ("a", "b"))
+    assert caught[0].startswith("[metric 'm'] ") and reason in caught[0]
 
 
-def test_a_stashed_measure_name_is_restored():
-    stash = '{"_v": 1, "model": "a", "measure_name": "n"}'
-    out, _ = _export(_model([_ds("a")], metrics=[_metric(
-        "a__n", "COUNT(*)",
-        custom_extensions=[{"vendor_name": "BORING_SEMANTIC_LAYER", "data": stash}])]))
-    assert out["a"]["measures"] == {"n": "_.count()"}
-
-
-def test_a_metric_mixing_metrics_and_columns_is_dropped():
-    _, caught = _export(_model([_ds("a")], metrics=[
-        _metric("n", "COUNT(*)"), _metric("r", "n + SUM(a.x)")]))
-    assert any("dropped" in m for m in caught)
+def test_a_model_scoped_metric_named_like_something_on_its_model_is_dropped():
+    out, caught = _export(_model(
+        [_orders(_metric("revenue", "SUM(amount)"))],
+        metrics=[_metric("revenue", "SUM(orders.net)"),
+                 _metric("amount", "MAX(orders.amount)")]))
+    assert out["orders"]["measures"] == {"revenue": "_.amount.sum()"}
+    assert [m for m in caught if "already used on model 'orders'" in m] == caught
+    assert len(caught) == 2
 
 
 # -- relationships -------------------------------------------------------------
 
+def _pair(**extra):
+    return [_ds("o", _field("cid"), _field("customer", "cust_key"),
+                _field("bucket", "cid + 1")),
+            _ds("c", _field("id"), **extra)]
+
+
 def test_a_relationship_becomes_a_join_on_its_from_dataset():
-    out, caught = _export(_model([_ds("o"), _ds("c")], [
-        _rel("o_to_c", "o", "c", ["cid"], ["id"])]))
+    out, caught = _export(_model(_pair(), [_rel("o_to_c", "o", "c", ["cid"], ["id"])]))
     assert out["o"]["joins"] == {"c": {"model": "c", "type": "one", "left_on": "cid",
                                        "right_on": "id"}}
     # `o_to_c` is the name import gives this join, so nothing is lost.
     assert caught == []
 
 
+def test_a_join_key_is_the_column_its_field_reads():
+    out, caught = _export(_model(_pair(), [_rel("o_to_c", "o", "c", ["customer"], ["id"])]))
+    assert out["o"]["joins"]["c"]["left_on"] == "cust_key"
+    assert caught == []
+
+
+@pytest.mark.parametrize(
+    ("cardinality", "join_type", "warned"),
+    [(None, "one", False), ("ManyToOne", "one", False), ("OneToMany", "many", False),
+     ("OneToOne", "one", True)],
+)
+def test_cardinality_sets_the_join_type(cardinality, join_type, warned):
+    extra = {} if cardinality is None else {"cardinality": cardinality}
+    out, caught = _export(_model(_pair(), [
+        _rel("o_to_c", "o", "c", ["cid"], ["id"], **extra)]))
+    # The join stays on `from`, which BSL's `many` reads the same way: one row of
+    # the declaring model, many of the joined one.
+    assert out["o"]["joins"]["c"]["type"] == join_type
+    assert "joins" not in out["c"]
+    assert [("OneToOne" in m) for m in caught] == ([True] if warned else [])
+
+
+def test_a_join_that_had_no_type_gets_none_unless_it_is_now_many():
+    rel = _rel("o_to_c", "o", "c", ["cid"], ["id"],
+               nonportable_extensions=_stashed(type=None))
+    out, _ = _export(_model(_pair(), [rel]))
+    assert "type" not in out["o"]["joins"]["c"]
+    out, _ = _export(_model(_pair(), [{**rel, "cardinality": "OneToMany"}]))
+    assert out["o"]["joins"]["c"]["type"] == "many"
+
+
 def test_two_joins_to_one_model_get_distinct_aliases():
-    out, _ = _export(_model([_ds("f"), _ds("a")], [
-        _rel("f_to_a", "f", "a", ["origin"], ["code"]),
-        _rel("dest", "f", "a", ["destination"], ["code"])]))
+    out, _ = _export(_model(
+        [_ds("f", _field("origin"), _field("destination")), _ds("a", _field("code"))],
+        [_rel("f_to_a", "f", "a", ["origin"], ["code"]),
+         _rel("dest", "f", "a", ["destination"], ["code"])]))
     assert list(out["f"]["joins"]) == ["a", "a_2"]
 
 
 @pytest.mark.parametrize(
     ("rel", "reason"),
-    [(_rel("r", "a", "b", ["x", "y"], ["x", "y"]), "multi-column"),
-     (_rel("r", "a", "a", ["p"], ["id"]), "self-join")],
+    [(_rel("r", "o", "c", ["cid", "customer"], ["id", "id"]), "multi-column"),
+     (_rel("r", "o", "o", ["cid"], ["customer"]), "self-join"),
+     (_rel("r", "o", "c", ["bucket"], ["id"]), "field 'o.bucket' is computed")],
 )
 def test_unrepresentable_relationships_are_dropped(rel, reason):
-    out, caught = _export(_model([_ds("a"), _ds("b")], [rel]))
-    assert "joins" not in out["a"]
+    out, caught = _export(_model(_pair(), [rel]))
+    assert "joins" not in out["o"]
     assert reason in caught[0]
 
 
 def test_a_relationship_to_an_unknown_dataset_is_an_error():
     with pytest.raises(ConversionError, match="unknown dataset"):
         _export(_model([_ds("a")], [_rel("r", "a", "z", ["x"], ["x"])]))
+
+
+def test_a_relationship_on_an_undeclared_field_is_an_error():
+    with pytest.raises(ConversionError, match="'nope' is not a declared field"):
+        _export(_model(_pair(), [_rel("r", "o", "c", ["nope"], ["id"])]))
 
 
 # -- root ----------------------------------------------------------------------
@@ -336,19 +533,37 @@ def test_malformed_input_is_a_conversion_error(mutate, message):
 
 
 def test_hand_authored_export():
-    out, caught = _export(load_fixture("hand_authored_ossie.yaml"))
-    assert list(out) == ["customers", "orders", "regions"]
-    assert out["orders"]["dimensions"]["size_band"] == (
-        "(_.amount >= 100).ifelse('large', 'small')")
+    text = load_fixture("hand_authored_ossie.yaml")
+    assert_ossie_is_valid(text, "hand_authored")
+    out, caught = _export(text)
+    assert list(out) == ["customers", "regions", "order_items", "orders"]
+    # The fixture writes the portable top-level `sql`, which every entry carries back.
+    assert out["orders"]["dimensions"]["size_band"] == {
+        "expr": "(_.amount >= 100).ifelse('large', 'small')",
+        "metadata": {"ossie": {"expression": {
+            "sql": "CASE WHEN amount >= 100 THEN 'large' ELSE 'small' END"}}}}
+    assert out["customers"]["dimensions"]["customer_id"]["expr"] == "_.id"
     assert out["customers"]["dimensions"]["email"]["expr"] == "_.email.lower()"
-    assert out["orders"]["measures"] == {
-        "revenue": {"expr": "_.amount.sum()",
-                    "metadata": {"ossie": {"datatype": "Decimal"}}}}
+    assert out["customers"]["measures"]["customer_count"]["expr"] == "_.id.nunique()"
+    assert {k: v if isinstance(v, str) else v["expr"]
+            for k, v in out["orders"]["measures"].items()} == {
+        "order_count": "_.count()",
+        "revenue": "_.amount.sum()",
+        "net_revenue": "(_.amount - _.discount).sum()",
+        "discounts": "_.discount.sum()",
+        "gross_revenue": "_.amount.sum()",
+    }
+    assert out["orders"]["calculated_measures"]["revenue_per_order"]["expr"] == (
+        "_.revenue / _.order_count")
+    assert out["orders"]["joins"] == {
+        "customers": {"model": "customers", "type": "one",
+                      "left_on": "customer_id", "right_on": "id"},
+        "order_items": {"model": "order_items", "type": "many",
+                        "left_on": "order_id", "right_on": "order_id"},
+    }
     assert sorted(m.split("]")[0] + "]" for m in caught) == [
         "[dataset 'regions']",
-        "[metric 'order_count']",
         "[metric 'revenue_per_customer']",
-        "[metric 'revenue_per_order']",
         "[model]",
         "[relationship 'orders_regions']",
     ]

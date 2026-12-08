@@ -17,7 +17,7 @@
 
 # Expected Ossie import of features_bsl.yml (model name "features").
 
-version: 0.2.0.dev0
+version: 0.3.0.dev0
 name: features
 datasets:
 - name: customers
@@ -28,36 +28,56 @@ datasets:
   fields:
   - name: customer_id
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: customer_id
   - name: odd name
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: '"customer name"'
   - name: signup_month
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: DATE_TRUNC('month', signed_up_at)
     dimension:
       is_time: true
-    custom_extensions:
+    nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
-      data: '{"_v": 1, "smallest_time_grain": "month"}'
+      data:
+        _v: 1
+        smallest_time_grain: month
   - name: segment
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: UPPER(segment)
-    custom_extensions:
+    nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
-      data: '{"_v": 1, "metadata": {"format": "badge"}}'
-  custom_extensions:
+      data:
+        _v: 1
+        metadata:
+          format: badge
+  metrics:
+  - name: 'n'
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: COUNT(*)
+    description: Customers
+  - name: lifetime_value
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(source.ltv)
+  nonportable_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "profile": "warehouse", "extra_dimensions": {"address_city":
-      "_.address.city"}}'
+    data:
+      _v: 1
+      profile: warehouse
+      extra_dimensions:
+        address_city: _.address.city
 - name: orders
   source: sales.orders
   primary_key:
@@ -65,67 +85,141 @@ datasets:
   fields:
   - name: order_id
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: order_id
   - name: customer_id
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: customer_id
   - name: ordered_at
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: ordered_at
     dimension:
       is_time: true
     description: When the order was placed
-    custom_extensions:
+    nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
-      data: '{"_v": 1, "is_event_timestamp": true, "smallest_time_grain": "TIME_GRAIN_SECOND",
-        "derived_dimensions": ["year", "month", "day"]}'
+      data:
+        _v: 1
+        is_event_timestamp: true
+        smallest_time_grain: TIME_GRAIN_SECOND
+        derived_dimensions:
+        - year
+        - month
+        - day
   - name: status
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: status
-    custom_extensions:
+    nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
-      data: '{"_v": 1, "long_form": true}'
+      data:
+        _v: 1
+        long_form: true
   - name: big_order
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: amount > 100 AND status = 'paid'
-    custom_extensions:
+    nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
-      data: '{"_v": 1, "long_form": true, "expr": "(_.amount>100)&(_.status==''paid'')"}'
-  custom_extensions:
+      data:
+        _v: 1
+        long_form: true
+        expr: (_.amount>100)&(_.status=='paid')
+  - name: store_key
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: store_key
+    nonportable_extensions:
+    - vendor_name: BORING_SEMANTIC_LAYER
+      data:
+        _v: 1
+        column_only: true
+  metrics:
+  - name: 'n'
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: COUNT(*)
+  - name: revenue
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(source.amount)
+    description: Gross revenue
+    nonportable_extensions:
+    - vendor_name: BORING_SEMANTIC_LAYER
+      data:
+        _v: 1
+        metadata:
+          format: currency
+          unit: USD
+  - name: paid_revenue
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(CASE WHEN status = 'paid' THEN source.amount ELSE 0 END)
+  - name: avg_order_value
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(source.amount) / COUNT(*)
+    description: Revenue per order
+    nonportable_extensions:
+    - vendor_name: BORING_SEMANTIC_LAYER
+      data:
+        _v: 1
+        calculated: true
+        expr: _.revenue / _.n
+  nonportable_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "filter": "_.status != ''void''", "extra_calculated_measures":
-      {"revenue_share": "_.revenue / _.all(_.revenue)"}, "extra_joins": {"calendar":
-      {"model": "dates", "type": "cross"}, "shipments": {"model": "shipments", "type":
-      "one", "how": "inner", "left_on": "order_id", "right_on": "order_id"}}}'
+    data:
+      _v: 1
+      filter: _.status != 'void'
+      extra_joins:
+        calendar:
+          model: dates
+          type: cross
+        shipments:
+          model: shipments
+          type: one
+          how: inner
+          left_on: order_id
+          right_on: order_id
+      extra_calculated_measures:
+        revenue_share: _.revenue / _.all(_.revenue)
 - name: order_lines
   source: order_lines
   fields:
   - name: order_id
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: order_id
   - name: sku
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: sku
+  metrics:
+  - name: units
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: SUM(source.quantity)
 - name: dates
   source: dim_date
   fields:
   - name: day
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: day
 - name: shipments
@@ -133,14 +227,32 @@ datasets:
   fields:
   - name: order_id
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: order_id
   - name: shipped_at
     expression:
-      dialects:
+      nonportable_dialects:
       - dialect: ANSI_SQL
         expression: shipped_at
+- name: stores
+  source: stores
+  fields:
+  - name: store_name
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: name
+  - name: id
+    expression:
+      nonportable_dialects:
+      - dialect: ANSI_SQL
+        expression: id
+    nonportable_extensions:
+    - vendor_name: BORING_SEMANTIC_LAYER
+      data:
+        _v: 1
+        column_only: true
 relationships:
 - name: buyer
   from: orders
@@ -149,80 +261,35 @@ relationships:
   - customer_id
   to_columns:
   - customer_id
-  custom_extensions:
+  nonportable_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "alias": "buyer"}'
+    data:
+      _v: 1
+      alias: buyer
 - name: orders_to_order_lines
-  from: order_lines
-  to: orders
+  from: orders
+  to: order_lines
   from_columns:
   - order_id
   to_columns:
   - order_id
-  custom_extensions:
+  cardinality: OneToMany
+- name: orders_to_stores
+  from: orders
+  to: stores
+  from_columns:
+  - store_key
+  to_columns:
+  - id
+  nonportable_extensions:
   - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "type": "many", "declared_on": "orders"}'
-metrics:
-- name: customers__n
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: COUNT(*)
-  description: Customers
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "customers", "measure_name": "n"}'
-- name: lifetime_value
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: SUM(customers.ltv)
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "customers"}'
-- name: orders__n
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: COUNT(*)
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "orders", "measure_name": "n"}'
-- name: revenue
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: SUM(orders.amount)
-  description: Gross revenue
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "orders", "metadata": {"format": "currency", "unit":
-      "USD"}}'
-- name: paid_revenue
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: SUM(CASE WHEN orders.status = 'paid' THEN orders.amount ELSE 0 END)
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "orders"}'
-- name: avg_order_value
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: revenue / orders__n
-  description: Revenue per order
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "orders", "calculated": true}'
-- name: units
-  expression:
-    dialects:
-    - dialect: ANSI_SQL
-      expression: SUM(order_lines.quantity)
-  custom_extensions:
-  - vendor_name: BORING_SEMANTIC_LAYER
-    data: '{"_v": 1, "model": "order_lines"}'
-custom_extensions:
+    data:
+      _v: 1
+      type: null
+nonportable_extensions:
 - vendor_name: BORING_SEMANTIC_LAYER
-  data: '{"_v": 1, "profile": {"type": "duckdb", "database": ":memory:"}}'
+  data:
+    _v: 1
+    profile:
+      type: duckdb
+      database: ':memory:'

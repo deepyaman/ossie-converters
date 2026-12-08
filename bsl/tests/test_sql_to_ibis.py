@@ -25,10 +25,10 @@ import ast
 
 import pytest
 
-from ossie_bsl.sql_to_ibis import column_qualifiers, name_ref, translate
+from ossie_bsl.sql_to_ibis import name_ref, translate
 
 
-def _t(sql, dialect="ANSI_SQL", **kwargs):
+def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
     return translate(sql, dialect, **kwargs)
 
 
@@ -190,9 +190,8 @@ def test_the_owning_dataset_qualifier_is_stripped():
     assert text is None and "customers.amount" in why
 
 
-def test_names_are_renamed_and_a_calculated_scope_uses_its_own_collisions():
-    assert _t("revenue / n", names={"n": "orders__n"}, calculated=True) == (
-        "_.revenue / _.orders__n", None)
+def test_a_calculated_scope_uses_its_own_collisions():
+    assert _t("revenue / n", calculated=True) == ("_.revenue / _.n", None)
     # `all` is a method of the calculated-measure scope, `count` is not.
     assert _t("all / count", calculated=True) == ('_["all"] / _.count', None)
 
@@ -203,7 +202,7 @@ def test_names_are_renamed_and_a_calculated_scope_uses_its_own_collisions():
         ("DATE_TRUNC('month', ts)", "SNOWFLAKE", "_.ts.truncate('M')"),
         ("DATE_TRUNC('MONTH', ts)", "DATABRICKS", "_.ts.truncate('M')"),
         ("DATE_TRUNC(ts, MONTH)", "BIGQUERY", "_.ts.truncate('M')"),
-        ("SUM(amount)", "OSSIE_SQL_2026", "_.amount.sum()"),
+        ("SUM(amount)", "ANSI_SQL", "_.amount.sum()"),
     ],
 )
 def test_warehouse_dialects_are_read_with_their_own_parser(sql, dialect, ibis):
@@ -224,7 +223,3 @@ def test_every_name_ref_is_valid_python_naming_that_column(name):
         assert tree.attr == name
     else:
         assert isinstance(tree, ast.Subscript) and tree.slice.value == name
-
-
-def test_column_qualifiers():
-    assert column_qualifiers("SUM(o.a) / COUNT(c.b) + x", "ANSI_SQL") == {"o", "c"}
