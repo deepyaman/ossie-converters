@@ -16,14 +16,15 @@
 # under the License.
 
 
-# A small Boring Semantic Layer model over the public US domestic flights dataset (the
-# one BSL's own examples and Malloy's samples use), written for these tests. It has
-# five models, a two-hop join (flights -> aircraft -> aircraft_models), a join alias
-# that differs from its model name (origin_airport), and a time dimension with a
-# smallest grain. No `profile`, so it loads against tables passed in by the caller.
+# A Boring Semantic Layer model written from scratch for these tests. Its subject is
+# airline on-time reporting: airlines, aircraft types, registered airframes, airports
+# and flown legs. It has five models, a two-hop join (flights -> aircraft ->
+# aircraft_models), a join alias that differs from its model name (origin_airport), and
+# a time dimension with a smallest grain. No `profile`, so it loads against tables
+# passed in by the caller.
 
 carriers:
-  table: carriers_tbl
+  table: airline_registry
   description: One row per airline, keyed by its two-letter code
   dimensions:
     code: _.code
@@ -32,12 +33,12 @@ carriers:
       description: Registered company name
     nickname: _.nickname
   measures:
-    carrier_count:
+    airlines_registered:
       expr: _.count()
       description: How many airlines
 
 aircraft_models:
-  table: aircraft_models_tbl
+  table: aircraft_type_catalog
   description: Make and model reference data
   dimensions:
     aircraft_model_code: _.aircraft_model_code
@@ -53,7 +54,7 @@ aircraft_models:
       description: Seats summed over models
 
 aircraft:
-  table: aircraft_tbl
+  table: airframe_registry
   description: One row per registered airframe
   dimensions:
     tail_num: _.tail_num
@@ -71,7 +72,7 @@ aircraft:
       right_on: aircraft_model_code
 
 airports:
-  table: airports_tbl
+  table: airport_facilities
   description: FAA facility register
   dimensions:
     code: _.code
@@ -93,7 +94,7 @@ airports:
       description: Elevation of the highest facility, in feet
 
 flights:
-  table: flights_tbl
+  table: flown_legs
   description: One row per scheduled flight leg
   dimensions:
     carrier: _.carrier
@@ -107,19 +108,19 @@ flights:
     dep_time:
       expr: _.dep_time
       description: Scheduled departure
+      is_time_dimension: true
+      smallest_time_grain: TIME_GRAIN_DAY
     arr_time:
       expr: _.arr_time
       description: Scheduled arrival
-      is_time_dimension: true
-      smallest_time_grain: TIME_GRAIN_DAY
     distance:
       expr: _.distance
       description: Great-circle distance in miles
   measures:
-    flight_count:
+    legs_flown:
       expr: _.count()
       description: How many legs
-    total_distance:
+    miles_flown:
       expr: _.distance.sum()
       description: Miles flown
     longest_leg:

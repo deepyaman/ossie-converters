@@ -20,7 +20,7 @@ version: 0.3.0.dev0
 name: flights
 datasets:
 - name: carriers
-  source: carriers_tbl
+  source: airline_registry
   description: One row per airline, keyed by its two-letter code
   fields:
   - name: code
@@ -34,12 +34,12 @@ datasets:
     expression:
       sql: nickname
   metrics:
-  - name: carrier_count
+  - name: airlines_registered
     expression:
       sql: COUNT(*)
     description: How many airlines
 - name: aircraft_models
-  source: aircraft_models_tbl
+  source: aircraft_type_catalog
   description: Make and model reference data
   fields:
   - name: aircraft_model_code
@@ -64,7 +64,7 @@ datasets:
       sql: SUM(seats)
     description: Seats summed over models
 - name: aircraft
-  source: aircraft_tbl
+  source: airframe_registry
   description: One row per registered airframe
   fields:
   - name: tail_num
@@ -82,7 +82,7 @@ datasets:
       sql: COUNT(*)
     description: How many airframes
 - name: airports
-  source: airports_tbl
+  source: airport_facilities
   description: FAA facility register
   fields:
   - name: code
@@ -120,7 +120,7 @@ datasets:
       sql: MAX(elevation)
     description: Elevation of the highest facility, in feet
 - name: flights
-  source: flights_tbl
+  source: flown_legs
   description: One row per scheduled flight leg
   fields:
   - name: carrier
@@ -140,28 +140,28 @@ datasets:
   - name: dep_time
     expression:
       sql: dep_time
-    description: Scheduled departure
-  - name: arr_time
-    expression:
-      sql: arr_time
     dimension:
       is_time: true
-    description: Scheduled arrival
+    description: Scheduled departure
     nonportable_extensions:
     - vendor_name: BORING_SEMANTIC_LAYER
       data:
         _v: 1
         smallest_time_grain: TIME_GRAIN_DAY
+  - name: arr_time
+    expression:
+      sql: arr_time
+    description: Scheduled arrival
   - name: distance
     expression:
       sql: distance
     description: Great-circle distance in miles
   metrics:
-  - name: flight_count
+  - name: legs_flown
     expression:
       sql: COUNT(*)
     description: How many legs
-  - name: total_distance
+  - name: miles_flown
     expression:
       sql: SUM(distance)
     description: Miles flown

@@ -71,17 +71,17 @@ def test_dimensions_measures_and_joins_map_to_ossie_objects():
     flights = by_name(model["datasets"])["flights"]
     fields = by_name(flights["fields"])
     assert expr_of(fields["distance"]) == "distance"
-    assert fields["arr_time"]["dimension"] == {"is_time": True}
-    assert stash_of(fields["arr_time"]) == {"smallest_time_grain": "TIME_GRAIN_DAY"}
+    assert fields["dep_time"]["dimension"] == {"is_time": True}
+    assert stash_of(fields["dep_time"]) == {"smallest_time_grain": "TIME_GRAIN_DAY"}
     # A model's measures are its dataset's own metrics. `distance` is a dimension
     # that passes the column through, so the metric names the field; `dep_delay` is
     # only a column of the table.
     assert "metrics" not in model
     metrics = by_name(flights["metrics"])
-    assert expr_of(metrics["total_distance"]) == "SUM(distance)"
+    assert expr_of(metrics["miles_flown"]) == "SUM(distance)"
     assert expr_of(metrics["mean_dep_delay"]) == "AVG(source.dep_delay)"
-    assert expr_of(metrics["flight_count"]) == "COUNT(*)"
-    assert stash_of(metrics["flight_count"]) == {}
+    assert expr_of(metrics["legs_flown"]) == "COUNT(*)"
+    assert stash_of(metrics["legs_flown"]) == {}
     rels = by_name(model["relationships"])
     assert rels["origin_airport"]["to"] == "airports"
     assert stash_of(rels["origin_airport"]) == {"alias": "origin_airport"}

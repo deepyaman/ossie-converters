@@ -248,8 +248,8 @@ def test_flights_export_loads_and_runs_in_bsl():
     models = _query_every_model(config, FLIGHTS_TYPES)
     flights = models["flights"]
     df = flights.group_by("origin_airport.city").aggregate(
-        "flight_count", "total_distance", "carriers.carrier_count").execute()
-    assert df["flight_count"].sum() == 3
+        "legs_flown", "miles_flown", "carriers.airlines_registered").execute()
+    assert df["legs_flown"].sum() == 3
 
 
 def test_features_export_loads_and_runs_in_bsl():
