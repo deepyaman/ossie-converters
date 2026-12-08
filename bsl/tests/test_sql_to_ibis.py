@@ -32,9 +32,9 @@ def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
     return translate(sql, dialect, **kwargs)
 
 
-@pytest.mark.parametrize(
-    ("sql", "ibis"),
-    [
+#: (Ossie SQL, the Ibis text export writes). test_bsl_loads_output.py evaluates both
+#: sides of every row on DuckDB and compares the values.
+TABLE = [
         # columns
         ("amount", "_.amount"),
         ('"col name"', '_["col name"]'),
@@ -68,9 +68,21 @@ def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
         ("MINUTE(ts)", "_.ts.minute()"),
         ("SECOND(ts)", "_.ts.second()"),
         ("EXTRACT(YEAR FROM ts)", "_.ts.year()"),
+        ("EXTRACT(QUARTER FROM ts)", "_.ts.quarter()"),
+        ("EXTRACT(MONTH FROM ts)", "_.ts.month()"),
         ("EXTRACT(WEEK FROM ts)", "_.ts.week_of_year()"),
+        ("EXTRACT(DAY FROM ts)", "_.ts.day()"),
+        ("EXTRACT(HOUR FROM ts)", "_.ts.hour()"),
+        ("EXTRACT(MINUTE FROM ts)", "_.ts.minute()"),
+        ("EXTRACT(SECOND FROM ts)", "_.ts.second()"),
+        ("DATE_TRUNC('year', ts)", "_.ts.truncate('Y')"),
+        ("DATE_TRUNC('quarter', ts)", "_.ts.truncate('Q')"),
         ("DATE_TRUNC('month', ts)", "_.ts.truncate('M')"),
+        ("DATE_TRUNC('week', ts)", "_.ts.truncate('W')"),
+        ("DATE_TRUNC('day', ts)", "_.ts.truncate('D')"),
+        ("DATE_TRUNC('hour', ts)", "_.ts.truncate('h')"),
         ("DATE_TRUNC('minute', ts)", "_.ts.truncate('m')"),
+        ("DATE_TRUNC('second', ts)", "_.ts.truncate('s')"),
         # strings
         ("LOWER(s)", "_.s.lower()"),
         ("UPPER(s)", "_.s.upper()"),
@@ -96,6 +108,11 @@ def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
         ("CAST(x AS INT)", "_.x.cast('int64')"),
         ("CAST(x AS BIGINT)", "_.x.cast('int64')"),
         ("CAST(x AS DOUBLE)", "_.x.cast('float64')"),
+        ("CAST(a AS FLOAT)", "_.a.cast('float64')"),
+        ("CAST(x AS SMALLINT)", "_.x.cast('int64')"),
+        ("CAST(a AS TEXT)", "_.a.cast('string')"),
+        ("CAST(ts AS TIME)", "_.ts.cast('time')"),
+        ("CAST(ts AS DATE)", "_.ts.cast('date')"),
         ("CAST(x AS DECIMAL)", "_.x.cast('decimal')"),
         ("CAST(x AS DECIMAL(10, 2))", "_.x.cast('decimal(10, 2)')"),
         ("CAST(x AS VARCHAR)", "_.x.cast('string')"),
@@ -105,6 +122,13 @@ def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
         # conditions
         ("CASE WHEN a > 1 THEN 'x' ELSE 'y' END", "(_.a > 1).ifelse('x', 'y')"),
         ("SUM(CASE WHEN a THEN x ELSE 0 END)", "_.a.ifelse(_.x, 0).sum()"),
+        ("CASE WHEN a > 1 THEN x ELSE NULL END", "(_.a > 1).ifelse(_.x, None)"),
+        ("COALESCE(NULLIF(a, 0), b)", "_.a.nullif(0).coalesce(_.b)"),
+        ("a IS NOT NULL AND b IN (1, 2)", "_.a.notnull() & _.b.isin([1, 2])"),
+        ("x / a", "_.x / _.a"),
+        ("a / b", "_.a / _.b"),
+        ("ROUND(x, 1)", "_.x.round(1)"),
+        ("TRIM(s) = 'AbC'", "_.s.strip() == 'AbC'"),
         ("a = 1", "_.a == 1"),
         ("a <> b", "_.a != _.b"),
         ("a != b", "_.a != _.b"),
@@ -138,8 +162,10 @@ def _t(sql, dialect="OSSIE_SQL_2026", **kwargs):
         ("-a + b", "-_.a + _.b"),
         ("-(a + b)", "-(_.a + _.b)"),
         ("ABS(x) + 1", "_.x.abs() + 1"),
-    ],
-)
+]
+
+
+@pytest.mark.parametrize(("sql", "ibis"), TABLE)
 def test_a_tabled_shape_is_translated(sql, ibis):
     assert _t(sql) == (ibis, None)
 

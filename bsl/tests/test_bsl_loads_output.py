@@ -54,6 +54,9 @@ import pytest
 ibis = pytest.importorskip("ibis")
 bsl = pytest.importorskip("boring_semantic_layer")
 
+# Ibis's DuckDB backend calls a DuckDB method that DuckDB has since deprecated.
+pytestmark = pytest.mark.filterwarnings("ignore:fetch_arrow_table:DeprecationWarning")
+
 import sqlglot  # noqa: E402
 from _util import FIXTURES, TPCDS, expr_of, load_fixture  # noqa: E402
 from boring_semantic_layer import from_config  # noqa: E402
@@ -266,6 +269,75 @@ def test_tpcds_export_loads_and_runs_in_bsl():
 def test_hand_authored_export_loads_and_runs_in_bsl():
     _query_every_model(_export(load_fixture("hand_authored_ossie.yaml")),
                        HAND_AUTHORED_TYPES)
+
+
+def test_an_exported_join_gives_the_numbers_its_relationship_describes():
+    """Direction, keys and cardinality, checked by what BSL computes through the join:
+    a swapped key, a reversed relationship or `one` for `many` each change a number
+    here. The keys are named differently on purpose, and one customer has no order."""
+    def field(name, sql=None):
+        return {"name": name, "expression": {"sql": sql or name}}
+
+    model = {
+        "version": "0.3.0.dev0", "name": "shop",
+        "datasets": [
+            {"name": "orders", "source": "orders", "primary_key": ["order_id"],
+             "fields": [field("order_id"), field("buyer", "customer_ref"),
+                        field("amount")],
+             "metrics": [{"name": "revenue", "expression": {"sql": "SUM(amount)"}},
+                         {"name": "orders_placed", "expression": {"sql": "COUNT(*)"}}]},
+            {"name": "customers", "source": "customers", "primary_key": ["id"],
+             "fields": [field("id"), field("segment")],
+             "metrics": [{"name": "people", "expression": {"sql": "COUNT(*)"}},
+                         {"name": "credit", "expression": {"sql": "SUM(source.credit)"}}]},
+        ],
+        "relationships": [
+            {"name": "orders_to_customers", "from": "orders", "to": "customers",
+             "from_columns": ["buyer"], "to_columns": ["id"]},
+            {"name": "their_orders", "from": "customers", "to": "orders",
+             "from_columns": ["id"], "to_columns": ["buyer"],
+             "cardinality": "OneToMany"},
+        ],
+    }
+    tables = {
+        "orders": ibis.memtable({"order_id": [1, 2, 3, 4, 5], "customer_ref": [10, 10, 10, 20, 20],
+                                 "amount": [10.0, 20.0, 30.0, 40.0, 50.0]}),
+        "customers": ibis.memtable({"id": [10, 20, 30], "segment": ["a", "b", "b"],
+                                    "credit": [100, 200, 400]}),
+    }
+    # Each direction is its own file: BSL cannot load two models that join each other.
+    for kept, declaring in (("orders_to_customers", "orders"), ("their_orders", "customers")):
+        one = {**model, "relationships": [r for r in model["relationships"]
+                                          if r["name"] == kept]}
+        config = _export(dump_yaml(one))
+        join = next(iter(config[declaring]["joins"].values()))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            loaded = from_config(config, tables=tables)[declaring]
+            if declaring == "orders":
+                assert join == {"model": "customers", "type": "one",
+                                "left_on": "customer_ref", "right_on": "id"}
+                frame = loaded.group_by("customers.segment").aggregate(
+                    "orders.revenue", "orders.orders_placed", "customers.people").execute()
+                assert sorted(frame.to_dict("records"), key=repr) == [
+                    {"customers.segment": "a", "orders.revenue": 60.0,
+                     "orders.orders_placed": 3, "customers.people": 1},
+                    {"customers.segment": "b", "orders.revenue": 90.0,
+                     "orders.orders_placed": 2, "customers.people": 1}]
+            else:
+                assert join == {"model": "orders", "type": "many",
+                                "left_on": "id", "right_on": "customer_ref"}
+                # Three orders must not triple customer 10's credit, and the customer
+                # with no order still counts. (On a model with joins BSL names each
+                # measure `model.measure`; a bare name is computed over the joined
+                # rows, which is BSL's doing and not something a file can change.)
+                frame = loaded.group_by("customers.segment").aggregate(
+                    "customers.credit", "customers.people", "orders.revenue").execute()
+                assert sorted(frame.fillna(0).to_dict("records"), key=repr) == [
+                    {"customers.segment": "a", "customers.credit": 100,
+                     "customers.people": 1, "orders.revenue": 60.0},
+                    {"customers.segment": "b", "customers.credit": 600,
+                     "customers.people": 2, "orders.revenue": 90.0}]
 
 
 def test_a_calculated_measure_cannot_reach_a_joined_model():
@@ -603,6 +675,15 @@ def _integral(node):
     return None
 
 
+@_rule("whole-second", "Postgres EXTRACT(SECOND ...) carries the fraction, so Ibis "
+       "floors it; SECOND is the whole second, 0 to 59 (core-spec)")
+def _second(node):
+    if (isinstance(node, exp.Floor) and isinstance(node.this, exp.Anonymous)
+            and node.this.name.upper() == "SECOND"):
+        return node.this
+    return None
+
+
 @_rule("is-not-null", "sqlglot reads `a IS NOT NULL` as a negated IS; the converter "
        "builds NOT (a IS NULL), the same predicate")
 def _is_not_null(node):
@@ -693,20 +774,218 @@ def _fixture_expressions():
 
 ORACLE_CASES = ([(f"table:{text}", text, TABLE_TYPES) for text, _ in TABLE]
                 + list(_fixture_expressions()))
-FIRED = set()
+
+
+def _oracle_pair(text, types, fired=None):
+    ours, why = ibis_to_sql.translate(text)
+    assert why is None
+    schema = {c: types[c] for c in _referenced_columns(text) if c in types}
+    return (_normalize(sqlglot.parse_one(ours), fired),
+            _normalize(_ibis_sql(text, schema), fired))
 
 
 @pytest.mark.parametrize(("label", "text", "types"), ORACLE_CASES,
                          ids=[c[0] for c in ORACLE_CASES])
 def test_ibis_compiles_each_expression_to_the_converters_sql(label, text, types):
-    ours, why = ibis_to_sql.translate(text)
-    assert why is None
-    schema = {c: types[c] for c in _referenced_columns(text) if c in types}
-    theirs = _normalize(_ibis_sql(text, schema), FIRED)
-    mine = _normalize(sqlglot.parse_one(ours), FIRED)
+    mine, theirs = _oracle_pair(text, types)
     assert mine == theirs, f"\n converter: {mine.sql()}\n ibis:      {theirs.sql()}"
 
 
 def test_every_normalization_rule_was_needed():
-    # Runs after the parametrized oracle cases (pytest keeps file order).
-    assert len(FIRED) == len(RULES), sorted({n for n, _, _ in RULES} - FIRED)
+    # Computed here, over every case, so the test gives the same answer alone, under
+    # `-k`, and in any order.
+    fired = set()
+    for _, text, types in ORACLE_CASES:
+        _oracle_pair(text, types, fired)
+    assert len(fired) == len(RULES), sorted({n for n, _, _ in RULES} - fired)
+
+
+# -- 3. Both sides of every translated shape give the same values ---------------------
+# The oracle above compares SQL with SQL. This compares answers: each row of the two
+# translation tables is evaluated twice on DuckDB, the Ossie SQL as SQL and the Ibis
+# text through Ibis, over rows chosen to tell lookalikes apart: NULLs in every column,
+# zeros, negatives, duplicates, an integer pair that does not divide evenly, a tie for
+# ROUND, strings with tabs and mixed case, and dates either side of a year's first week.
+
+_N, _S = None, "string"
+VALUE_ROWS = {
+    "rid": [0, 1, 2, 3, 4, 5, 6, 7],
+    "amount": [10.5, -3.25, 0.0, 10.5, _N, 7.0, 2.5, -0.5],
+    "cust": [1, 2, 2, _N, 3, 1, 0, -4],
+    "a": [1, 2, 0, -2, _N, 1, 3, 7],
+    "b": [2, 2, _N, 5, 1, 0, -1, 2],
+    "c": [3, 1, 4, _N, 3, 0, 2, -3],
+    "x": [2.5, -2.5, 0.125, 1.005, _N, 0.0, -7.75, 3.5],
+    "distance": [100.0, 0.0, _N, 250.5, 250.5, -1.0, 3.0, 8.0],
+    "ts": [datetime.datetime(2021, 1, 3, 23, 59, 30), datetime.datetime(2021, 1, 4, 0, 0),
+           datetime.datetime(2020, 12, 31, 12, 30, 15), _N,
+           datetime.datetime(2024, 2, 29, 6, 5, 4), datetime.datetime(2024, 2, 29, 6, 5, 4),
+           datetime.datetime(2023, 7, 15, 18, 45), datetime.datetime(2019, 11, 9, 1, 1, 1)],
+    "s": ["abc", " \tAbC  ", "", _N, "x%y", "aXa", "abc", "ba"],
+    "t": ["x", _N, "", "yy", "x", "Zz", " ", "q"],
+    "first": ["Ada", "bo", _N, "", "Cy", "Ada", "de la", "E"],
+    "last": ["Lovelace", _N, "Solo", "X", "", "Lovelace", "Cruz", "e"],
+    "flag": [True, False, _N, True, True, False, _N, False],
+    "col name": [5, _N, 0, -1, 5, 2, 9, 3],
+    "from": [1, 1, 2, _N, 0, -3, 4, 4],
+    "_private": [1, _N, 3, 4, 0, -6, 7, 7],
+    "count": [4, 0, _N, -2, 4, 6, 1, 9],
+}
+# Most columns of the tables are used as numbers; a few rows use `a`, `b`, `c` as
+# strings or as conditions. Each row is evaluated under the first typing in which both
+# sides run.
+VALUE_TYPES = {
+    "rid": "int64", "amount": "float64", "cust": "int64", "a": "int64", "b": "int64",
+    "c": "int64", "x": "float64", "distance": "float64", "ts": "timestamp", "s": _S,
+    "t": _S, "first": _S, "last": _S, "flag": "boolean", "col name": "int64",
+    "from": "int64", "_private": "int64", "count": "int64",
+}
+VALUE_TYPINGS = {
+    "numbers": {},
+    "strings": {"a": ["x", "xy", _N, "", "y", "x1", "X", "zx"], "b": ["1", _N, "x", "", "b", "b", " ", "2"],
+                "c": [_N, "c", "", "x", "c", "9", "c", "C"]},
+    "conditions": {"a": [True, False, _N, True, False, _N, True, True],
+                   "b": [True, True, False, _N, False, True, _N, False],
+                   "c": [False, _N, True, True, False, False, True, _N]},
+    # For the casts of text to a date or a timestamp.
+    "date text": {"x": ["2021-01-03", "2020-12-31", _N, "2024-02-29", "2024-02-29",
+                        "1999-01-01", "2023-07-15", "2019-11-09"]},
+}
+
+
+@pytest.fixture(scope="module")
+def value_tables():
+    con = ibis.duckdb.connect()
+    tables = {}
+    for typing, overrides in VALUE_TYPINGS.items():
+        rows = {**VALUE_ROWS, **overrides}
+        types = {**VALUE_TYPES, **{c: ("boolean" if typing == "conditions" else _S)
+                                   for c in overrides}}
+        tables[typing] = con.create_table(
+            f"values_{typing.replace(' ', '_')}", obj=ibis.memtable(rows, schema=ibis.schema(types)))
+    return con, tables
+
+
+def _spec_trim(node):
+    # OSSIE_SQL_2026 TRIM removes all whitespace; DuckDB's removes spaces.
+    if isinstance(node, exp.Trim) and node.expression is None:
+        return exp.Trim(this=node.this, expression=exp.Literal.string(" \t\n\r\v\f"))
+    return node
+
+
+def _plain(value):
+    """A value as both engines' drivers can be compared on: no NaN/NaT/None split, no
+    numpy or Decimal wrappers, floats rounded past the noise of two code paths."""
+    if value is None or (isinstance(value, float) and value != value):
+        return None
+    if type(value).__name__ in ("NaTType", "NAType"):
+        return None
+    if hasattr(value, "to_pydatetime"):
+        return value.to_pydatetime()
+    if isinstance(value, datetime.date) and not isinstance(value, datetime.datetime):
+        return datetime.datetime(value.year, value.month, value.day)
+    if isinstance(value, bool) or type(value).__name__ == "bool_":
+        return bool(value)
+    if isinstance(value, (int, float, decimal.Decimal)) or hasattr(value, "item"):
+        return round(float(value), 9)
+    return value
+
+
+def _sql_values(con, table, sql, aggregate):
+    tree = sqlglot.parse_one(sql).transform(_spec_trim)
+    query = f"SELECT {tree.sql('duckdb')} AS v FROM {table.get_name()}"
+    rows = con.raw_sql(query if aggregate else query + " ORDER BY rid").fetchall()
+    return [_plain(row[0]) for row in rows]
+
+
+def _ibis_values(table, text):
+    value = safe_eval(text, context={"_": ibis._}).unwrap().resolve(table)
+    if value.op().shape.is_scalar():
+        return [_plain(table.aggregate(v=value).execute()["v"][0])]
+    frame = table.order_by("rid").select(v=value).execute()
+    return [_plain(v) for v in frame["v"].tolist()]
+
+
+def _both(value_tables, sql, text):
+    """(typing, SQL values, Ibis values) under the first typing in which both run."""
+    con, tables = value_tables
+    aggregate = sqlglot.parse_one(sql).find(exp.AggFunc) is not None or "APPROX" in sql \
+        or "VAR_POP" in sql
+    errors = []
+    for typing, table in tables.items():
+        try:
+            return typing, _sql_values(con, table, sql, aggregate), _ibis_values(table, text)
+        except Exception as e:  # noqa: BLE001 - a typing the expression does not fit
+            errors.append(f"{typing}: {type(e).__name__}: {str(e).splitlines()[0][:120]}")
+    raise AssertionError(f"no typing evaluates both sides of {sql!r} / {text!r}:\n  "
+                         + "\n  ".join(errors))
+
+
+# Rows where the two sides are known not to agree on DuckDB, with the reason. Each is
+# documented in the README ("Where the two sides differ"), and asserted to differ, so
+# an entry that stops being true fails.
+VALUES_DIFFER = {
+    "CONCAT(a, b, c)": "DuckDB CONCAT treats NULL as an empty string; Ibis `+` is NULL",
+}
+# Approximate by definition: compared within the error the spec allows (~2%).
+APPROXIMATE = {"APPROX_COUNT_DISTINCT(cust)"}
+
+from test_ibis_to_sql import BOOLEAN_AGGREGATES, PLUS  # noqa: E402
+from test_sql_to_ibis import TABLE as EXPORT_TABLE  # noqa: E402
+
+EXPORT_VALUE_CASES = [(sql, text) for sql, text in EXPORT_TABLE]
+IMPORT_VALUE_CASES = [(sql, text) for text, sql in TABLE + BOOLEAN_AGGREGATES + PLUS]
+
+
+def _assert_same_values(value_tables, sql, text):
+    typing, from_sql, from_ibis = _both(value_tables, sql, text)
+    if sql in VALUES_DIFFER:
+        assert from_sql != from_ibis, f"{sql} now agrees: {VALUES_DIFFER[sql]}"
+        return
+    if sql in APPROXIMATE:
+        assert from_sql == pytest.approx(from_ibis, rel=0.05)
+        return
+    assert from_sql == from_ibis, (
+        f"\n typing:   {typing}\n Ossie SQL {sql!r}:\n   {from_sql}"
+        f"\n Ibis {text!r}:\n   {from_ibis}")
+
+
+@pytest.mark.parametrize(("sql", "text"), EXPORT_VALUE_CASES,
+                         ids=[c[0] for c in EXPORT_VALUE_CASES])
+def test_an_exported_expression_computes_what_its_sql_computes(value_tables, sql, text):
+    """Export: the Ossie SQL of each row of test_sql_to_ibis.TABLE, and the Ibis text
+    export writes for it."""
+    assert sql_to_ibis.translate(sql, "OSSIE_SQL_2026") == (text, None)
+    _assert_same_values(value_tables, sql, text)
+
+
+@pytest.mark.parametrize(("sql", "text"), IMPORT_VALUE_CASES,
+                         ids=[c[1] for c in IMPORT_VALUE_CASES])
+def test_an_imported_expression_computes_what_its_ibis_computes(value_tables, sql, text):
+    """Import: the Ibis text of each row of the tables in test_ibis_to_sql.py, and the
+    Ossie SQL import writes for it."""
+    assert ibis_to_sql.translate(text) == (sql, None)
+    _assert_same_values(value_tables, sql, text)
+
+
+def test_the_value_rows_can_tell_lookalikes_apart(value_tables):
+    """The data is only useful if a wrong translation changes an answer on it."""
+    lookalikes = [
+        ("AVG(amount)", "_.amount.sum()"), ("STDDEV_POP(amount)", "_.amount.std()"),
+        ("VARIANCE(amount)", "_.amount.var(how='pop')"),
+        ("COUNT(amount)", "_.count()"), ("COUNT(DISTINCT cust)", "_.cust.count()"),
+        ("SUBSTRING(s, 2, 3)", "_.s.substr(2, 3)"), ("a NOT IN (1, -2)", "_.a.isin([1, -2])"),
+        ("a IS NULL", "_.a.notnull()"), ("EXTRACT(DAY FROM ts)", "_.ts.month()"),
+        ("MINUTE(ts)", "_.ts.second()"), ("HOUR(ts)", "_.ts.minute()"),
+        ("DATE_TRUNC('hour', ts)", "_.ts.truncate('D')"),
+        ("CAST(x AS BIGINT)", "_.x.cast('float64')"), ("TRIM(s)", "_.s"),
+        ("a = 1 AND b = 2 OR c = 3", "(_.a == 1) & ((_.b == 2) | (_.c == 3))"),
+        ("a - (b - c)", "_.a - _.b - _.c"), ("SUM(x) / COUNT(*)", "_.x.mean()"),
+        ("SUM(CAST(a > 1 AS INT))", "(_.a > 1).ifelse(1, 0).mean()"),
+        ("AVG(CAST(a > 1 AS INT))", "(_.a > 1).ifelse(1, 0).mean()"),
+        ("ROUND(x)", "_.x.floor()"), ("a % 2 = 0", "_.a % 2 == 1"),
+        ("EXTRACT(WEEK FROM ts)", "_.ts.month()"), ("COALESCE(a, b, 0)", "_.a.coalesce(0)"),
+    ]
+    for sql, text in lookalikes:
+        _, from_sql, from_ibis = _both(value_tables, sql, text)
+        assert from_sql != from_ibis, f"{sql} and {text} give the same values"

@@ -287,11 +287,13 @@ A closed table either translates an expression exactly or refuses it. A partial
 rewrite fails silently: an unknown function passed through, or an aggregate moved
 across a join, produces a model that loads and returns the wrong number.
 
-Ibis is used instead as a test oracle: with the optional `bsl` extra installed, every
-expression in the test corpus is compiled by Ibis and compared with what the converter
-produced (see [Development](#development)). That comparison found two mistranslations
-during development, both fixed: `_.x == None` had become `x = NULL`, and
-`.round(digits=2)` was accepted although Ibis takes the digits only positionally.
+Ibis and BSL are used instead as test oracles, with the optional `bsl` extra installed
+(see [Development](#development)): each row of both translation tables is evaluated
+on DuckDB as Ossie SQL and as the Ibis text, and the values must agree; and every Ibis
+expression import accepts is compiled by Ibis and compared with the SQL import writes.
+The second check found two mistranslations during development, both fixed:
+`_.x == None` had become `x = NULL`, and `.round(digits=2)` was accepted although Ibis
+takes the digits only positionally.
 
 ## Non-portable extensions
 
@@ -455,12 +457,26 @@ uv sync --extra bsl
 uv run pytest tests/test_bsl_loads_output.py
 ```
 
-It loads every exported fixture with BSL's own `from_config` over in-memory DuckDB tables
-and queries each model, and it compiles every expression in the corpus with
-`ibis.to_sql` and compares the result with the converter's SQL as parsed trees. The
-comparison applies named normalisation rules for spellings that differ but mean the
-same (`EXTRACT(YEAR FROM x)` vs `YEAR(x)`); each rule must fire at least once, so an
-unneeded rule fails the run.
+It asks four things of BSL and Ibis themselves:
+
+- **Does BSL load what export writes?** Every exported fixture is loaded with
+  `from_config` over in-memory DuckDB tables and every model is queried. A join is
+  checked by the numbers BSL computes through it, in both directions.
+- **Does a translated expression compute the same thing?** Each row of the tables in
+  `test_sql_to_ibis.py` (export) and `test_ibis_to_sql.py` (import) is evaluated twice
+  on DuckDB, the Ossie SQL as SQL and the Ibis text through Ibis, over rows with NULLs,
+  zeros, negatives, duplicates, a rounding tie and whitespace, and the values are
+  compared. The one row known to differ (`CONCAT` and NULL) is asserted to differ. A
+  further test checks that the rows tell lookalikes apart (`AVG` from `SUM`, sample from
+  population, `IN` from `NOT IN`).
+- **Does import write the SQL Ibis would?** Every expression import accepts, from the
+  table and from the fixtures, is compiled with `ibis.to_sql` and compared with the
+  converter's SQL as parsed trees. Named normalisation rules cover spellings that differ
+  but mean the same (`EXTRACT(YEAR FROM x)` vs `YEAR(x)`); each must fire at least once.
+  This checks the import translator only: the text it starts from is what export wrote.
+- **Does BSL resolve names the way import assumes?** See
+  [Fields and columns](#fields-and-columns). Each rule is pinned, and the metrics import
+  writes for such models are evaluated as SQL and compared with what BSL computes.
 
 The TPC-DS golden test and its exact warning count read
 `tests/fixtures/spec_tpcds_semantic_model.yaml`, a copy of the spec's
