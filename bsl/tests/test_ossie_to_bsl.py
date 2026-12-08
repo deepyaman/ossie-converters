@@ -141,6 +141,83 @@ def test_a_query_source_is_an_error(source):
         _export(_model([_ds("m", source=source)]))
 
 
+@pytest.mark.parametrize(
+    ("source", "database", "table", "reimported"),
+    [
+        # Quotes delimit a part; they are not part of the name BSL passes on.
+        ('"DB"."My Schema"."Orders"', ["DB", "My Schema"], "Orders",
+         'DB."My Schema".Orders'),
+        ('"my db"."sch.ema".tbl', ["my db", "sch.ema"], "tbl", None),
+        ('"a ""quoted"" name"', None, 'a "quoted" name', None),
+        ("`proj`.`data set`.t", ["proj", "data set"], "t", 'proj."data set".t'),
+        ("my-project.web.sessions", ["my-project", "web"], "sessions", None),
+        # A keyword is a legal part of a dotted name.
+        ("with.t", "with", "t", None),
+        ("select", None, "select", None),
+    ],
+)
+def test_a_source_is_split_as_a_dotted_identifier(source, database, table, reimported):
+    out, caught = _export(_model([_ds("m", source=source)]))
+    assert out["m"].get("database") == database
+    assert out["m"]["table"] == table
+    if reimported is None:
+        assert caught == []
+    else:
+        assert caught == [
+            f"[dataset 'm'] source {source} is written to Boring Semantic Layer without "
+            f"its quoting, which a model has no slot for; import reads it back as "
+            f"{reimported}"]
+
+
+@pytest.mark.parametrize("source", ["read_csv('x.csv')", "TABLE(fn())", "a..b", "a.b.",
+                                    "a b.c", '"unterminated', '""'])
+def test_a_source_that_is_not_a_table_name_is_an_error(source):
+    with pytest.raises(ConversionError, match="not a dotted table name"):
+        _export(_model([_ds("m", source=source)]))
+
+
+def test_a_values_source_is_an_error():
+    with pytest.raises(ConversionError, match="query"):
+        _export(_model([_ds("m", source="VALUES (1)")]))
+
+
+def test_a_stashed_table_is_replayed_only_while_the_source_is_what_import_wrote():
+    stash = _stashed(database=["dev"], table="orders_old")
+    kept, caught = _export(_model([_ds("orders", source="dev.orders_old",
+                                       nonportable_extensions=stash)]))
+    assert kept["orders"] == {"table": "orders_old", "database": ["dev"]}
+    assert caught == []
+    edited, caught = _export(_model([_ds("orders", source="prod.sales.orders_v2",
+                                         nonportable_extensions=stash)]))
+    assert edited["orders"] == {"table": "orders_v2", "database": ["prod", "sales"]}
+    assert caught == [
+        "[dataset 'orders'] source has changed since import; the stashed database and "
+        "table (['dev'], 'orders_old') no longer describe it and are dropped"]
+
+
+def test_a_primary_key_added_later_wins_over_a_stashed_is_entity():
+    field = _field("id", nonportable_extensions=_stashed(is_entity=False))
+    out, caught = _export(_model([_ds("m", field, primary_key=["id"])]))
+    assert out["m"]["dimensions"]["id"] == {"expr": "_.id", "is_entity": True}
+    assert caught == ["[m.id] the stashed is_entity: False is dropped; the field is "
+                      "the dataset's primary key"]
+
+
+def test_a_column_only_field_that_gained_attributes_is_a_dimension():
+    """Import marks a join key no dimension exposes `column_only`, so export does not
+    invent a dimension. Once someone describes or types it, it is a field like any
+    other."""
+    bare = _field("cid", nonportable_extensions=_stashed(column_only=True))
+    out, _ = _export(_model([_ds("m", bare, _field("x"))]))
+    assert set(out["m"]["dimensions"]) == {"x"}
+    for extra in ({"description": "the customer"}, {"datatype": "Integer"},
+                  {"label": "Customer"}, {"ai_context": "join key"}):
+        edited = _field("cid", nonportable_extensions=_stashed(column_only=True), **extra)
+        out, caught = _export(_model([_ds("m", edited, _field("x"))]))
+        assert set(out["m"]["dimensions"]) == {"cid", "x"}, extra
+        assert caught == []
+
+
 def test_join_targets_precede_the_models_that_join_them():
     model = _model(
         [_ds("a", _field("b_id")), _ds("b", _field("b_id"), _field("c_id")),

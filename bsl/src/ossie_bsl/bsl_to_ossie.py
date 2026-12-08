@@ -48,13 +48,12 @@ from ._common import (
     ConversionError,
     dump_yaml,
     expression_of,
-    join_source,
     list_of,
     load_yaml,
     optional,
     pick_expression,
     require_str,
-    split_source,
+    source_of,
     warn,
     write_stash,
 )
@@ -173,13 +172,9 @@ def _convert_dataset(name, cfg, columns):
     table = cfg["table"]
     database = cfg.get("database")
     stash = {}
-    source = join_source(database, table)
-    if source is None or _split(source) != (database, table):
-        # `database` (or a dotted `table`) in a shape the dotted source cannot
-        # reproduce: keep both verbatim.
-        parts = [] if database is None else (
-            [database] if isinstance(database, str) else database)
-        source = ".".join([*parts, table])
+    source, exact = source_of(database, table)
+    if not exact:
+        # `database` in a shape the dotted source cannot give back: keep both verbatim.
         stash["database"] = database
         stash["table"] = table
     dataset = {"name": name, "source": source}
@@ -222,13 +217,6 @@ def _finish_dataset(dataset, entities, one_side_keys):
         write_stash(field, field.pop("_stash"))
         if "nonportable_extensions" in field:
             field["nonportable_extensions"] = field.pop("nonportable_extensions")
-
-
-def _split(source):
-    try:
-        return split_source(source)
-    except ConversionError:
-        return None
 
 
 def _one_side_keys(dataset, relationships):

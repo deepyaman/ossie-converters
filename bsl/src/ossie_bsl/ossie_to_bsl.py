@@ -49,13 +49,13 @@ from ._common import (
     expect,
     foreign_vendor_extensions,
     is_plain,
-    is_query_source,
     list_of,
     load_yaml,
     optional,
     pick_expression,
     read_stash,
     require_str,
+    source_of,
     split_source,
     warn,
 )
@@ -208,14 +208,24 @@ class _Exporter:
         out = self.out[name]
         stash = read_stash(ds)
         source = require_str(ds, "source", f"dataset '{name}'")
-        if is_query_source(source):
-            raise ConversionError(
-                f"dataset '{name}': source is a query; a Boring Semantic Layer model "
-                "reads a table")
-        if "table" in stash:
-            database, table = stash.get("database"), stash["table"]
+        stashed = (stash.get("database"), stash["table"]) if "table" in stash else None
+        if stashed is not None and source_of(*stashed)[0] == source:
+            # What import could not spell as a dotted name, still describing the source.
+            database, table = stashed
         else:
-            database, table = split_source(source)
+            if stashed is not None:
+                warn(f"dataset '{name}'", "source has changed since import; the stashed "
+                     f"database and table {stashed!r} no longer describe it and are "
+                     "dropped")
+            try:
+                database, table = split_source(source)
+            except ConversionError as e:
+                raise ConversionError(f"dataset '{name}': {e}") from e
+            reimported = source_of(database, table)[0]
+            if "".join(reimported.split()) != "".join(source.split()):
+                warn(f"dataset '{name}'", f"source {source} is written to Boring "
+                     "Semantic Layer without its quoting, which a model has no slot for; "
+                     f"import reads it back as {reimported}")
         out["table"] = table
         if database is not None:
             out["database"] = database
@@ -238,7 +248,7 @@ class _Exporter:
         plans, kept = {}, []
         for field in ds.get("fields") or []:
             fname = require_str(field, "name", f"{scope} field")
-            if read_stash(field).get("column_only") and self.scopes[name].column_of(fname):
+            if self._is_column_only(name, field):
                 # A join key import declared as a field; BSL reads the column itself.
                 kept.append(field)
                 continue
@@ -277,6 +287,17 @@ class _Exporter:
                 return scope
             for name in stale:
                 texts[name] = plans[name]["text"]
+    def _is_column_only(self, dataset, field):
+        """True for a field import declared only so a relationship could name a join
+        key: marked `column_only`, still a plain column, and still carrying nothing a
+        dimension would hold. One that has since been described or typed is exported
+        as the dimension it now is."""
+        return bool(
+            read_stash(field).get("column_only")
+            and self.scopes[dataset].column_of(field.get("name"))
+            and set(field) <= {"name", "expression", "nonportable_extensions"}
+            and not foreign_vendor_extensions(field))
+
     def _entity_field(self, name, ds):
         """The field a single-field primary key marks `is_entity`, or None."""
         pk = ds.get("primary_key")
@@ -288,7 +309,7 @@ class _Exporter:
                  "dimension)")
             return None
         for field in ds.get("fields") or []:
-            if field.get("name") == pk[0] and not read_stash(field).get("column_only"):
+            if field.get("name") == pk[0] and not self._is_column_only(name, field):
                 return pk[0]
         warn(scope, f"primary_key {pk} names no field that becomes a dimension; dropped")
         return None
@@ -307,12 +328,13 @@ class _Exporter:
             return None
         # `back` is the SQL of `text` when every name in it is a table column, which
         # is what the Ossie expression says.
-        return {"field": field, "sql": sql, "text": text,
+        return {"field": field, "scope": scope, "sql": sql, "text": text,
                 "back": ibis_to_sql.translate(text)[0],
                 "stashed": read_stash(field).get("expr")}
 
     def _convert_field(self, plan, dimensions, *, is_entity):
         field, sql = plan["field"], plan["sql"]
+        field_scope = plan["scope"]
         stash = read_stash(field)
         expression = field.get("expression")
         text = dimensions.exprs[field["name"]]
@@ -323,8 +345,14 @@ class _Exporter:
         entry = {"expr": text}
         if field.get("description") is not None:
             entry["description"] = field["description"]
-        if is_entity or "is_entity" in stash:
-            entry["is_entity"] = stash.get("is_entity", True)
+        if is_entity:
+            # The primary key is core Ossie; a stashed flag never overrides it.
+            if stash.get("is_entity", True) is not True:
+                warn(f"{field_scope}", f"the stashed is_entity: {stash['is_entity']} is "
+                     "dropped; the field is the dataset's primary key")
+            entry["is_entity"] = True
+        elif "is_entity" in stash:
+            entry["is_entity"] = stash["is_entity"]
         if "is_event_timestamp" in stash:
             entry["is_event_timestamp"] = stash["is_event_timestamp"]
         ossie = {}

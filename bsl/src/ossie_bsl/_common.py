@@ -20,7 +20,7 @@
 Both directions are pure offline YAML transforms. The cross-cutting concerns live
 here: version constants, the dialect preference order, the `nonportable_extensions` stash
 protocol, YAML 1.2 load/dump, and splitting a dataset `source` into the `database` +
-`table` pair a Boring Semantic Layer model uses.
+`table` pair a Boring Semantic Layer model uses (and joining it back).
 """
 
 import datetime
@@ -28,7 +28,10 @@ import math
 import re
 import warnings
 
+import sqlglot
 import yaml
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 # Apache Ossie semantic model spec version this converter targets (see core-spec).
 #
@@ -378,22 +381,83 @@ def _checked_expression(expr):
     return expr
 
 
-def is_query_source(source):
-    """True if a dataset `source` is a SELECT/WITH query rather than a table name."""
-    return bool(re.match(r"(?i)\s*\(?\s*(select|with)\b", str(source or "")))
+# An unquoted part of a dotted table name: anything without whitespace, a quote, a
+# bracket or a separator. Looser than a SQL identifier on purpose, since a BigQuery
+# project id has hyphens (`my-project.web.sessions`).
+_PLAIN_PART = re.compile(r"\A[^\s()'\"`,;.]+\Z")
+_SOURCE_READERS = (None, "snowflake", "databricks", "bigquery")
+
+
+def _source_parts(source):
+    """The parts of a dotted table name, unquoted, or None if `source` is not one.
+
+    A part is a run of plain characters, or anything inside double quotes or
+    backticks, where a doubled quote stands for one.
+    """
+    text, parts, i = source.strip(), [], 0
+    n = len(text)
+    while True:
+        if i < n and text[i] in '"`':
+            quote, chars = text[i], []
+            i += 1
+            while True:
+                if i >= n:
+                    return None
+                if text[i] == quote:
+                    if text[i + 1:i + 2] != quote:
+                        break
+                    i += 1
+                chars.append(text[i])
+                i += 1
+            i += 1
+            part = "".join(chars)
+            if not part:
+                return None
+        else:
+            end = text.find(".", i)
+            end = n if end < 0 else end
+            part = text[i:end].strip()
+            i = end
+            if not _PLAIN_PART.match(part):
+                return None
+        parts.append(part)
+        while i < n and text[i].isspace():
+            i += 1
+        if i >= n:
+            return parts
+        if text[i] != ".":
+            return None
+        i += 1
+        while i < n and text[i].isspace():
+            i += 1
+
+
+def _is_query(source):
+    """True if `source` parses as a query in any dialect this converter reads."""
+    for reader in _SOURCE_READERS:
+        try:
+            tree = sqlglot.parse_one(source, read=reader)
+        except (SqlglotError, RecursionError):
+            continue
+        if isinstance(tree, (exp.Query, exp.Values)):
+            return True
+    return False
 
 
 def split_source(source):
     """Split an Ossie dataset `source` into a BSL (`database`, `table`) pair.
 
-    `a.b.c` -> (["a", "b"], "c"); `a.b` -> ("a", "b"); `t` -> (None, "t"). A query
-    source has no BSL equivalent (a model reads one table), so it is an error.
+    `a.b.c` -> (["a", "b"], "c"); `a.b` -> ("a", "b"); `t` -> (None, "t"). Quotes
+    delimit a part and are removed: BSL passes each name on as it is written. A source
+    that is not a dotted name (a query, a table function) has no BSL equivalent, since
+    a model reads one table, so it is an error.
     """
-    if is_query_source(source):
-        raise ConversionError(
-            f"source {source!r} is a query; a Boring Semantic Layer model reads a table")
-    parts = [p.strip() for p in str(source).strip().split(".")]
-    if not all(parts):
+    parts = _source_parts(source)
+    if parts is None:
+        if _is_query(source):
+            raise ConversionError(
+                f"source {source!r} is a query; a Boring Semantic Layer model reads a "
+                "table")
         raise ConversionError(f"source {source!r} is not a dotted table name")
     if len(parts) == 1:
         return None, parts[0]
@@ -402,22 +466,25 @@ def split_source(source):
     return parts[:-1], parts[-1]
 
 
-def join_source(database, table):
-    """Inverse of split_source: the dotted Ossie `source` for a BSL model.
+def _quote_part(name):
+    if _PLAIN_PART.match(name):
+        return name
+    return '"' + name.replace('"', '""') + '"'
 
-    Returns None when `database` has a shape split_source cannot reproduce (a
-    non-string entry, an empty part, or a part containing a dot), so the caller
-    stashes it verbatim.
+
+def source_of(database, table):
+    """The Ossie `source` for a BSL model's `database` and `table`, and whether
+    `split_source` gives that pair back.
+
+    Each part that is not a plain name is double-quoted. The pair does not survive
+    when a part is empty, or when `database` is a list of fewer than two names (`[a]`
+    and `a` both name a one-part database, and only the string comes back); the
+    caller then keeps it in the stash.
     """
-    if database is None:
-        return table
-    parts = [database] if isinstance(database, str) else database
-    if not isinstance(parts, list) or not parts:
-        return None
-    if not all(isinstance(p, str) and p and "." not in p and p.strip() == p
-               for p in parts):
-        return None
-    if isinstance(database, list) and len(parts) == 1:
-        # `[a]` and `a` both name a one-part database; only the string survives.
-        return None
-    return ".".join([*parts, str(table)])
+    names = [] if database is None else (
+        [database] if isinstance(database, str) else list(database))
+    names.append(table)
+    if not all(names):
+        return ".".join(names), False
+    exact = not (isinstance(database, list) and len(database) < 2)
+    return ".".join(_quote_part(name) for name in names), exact

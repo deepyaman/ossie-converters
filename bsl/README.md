@@ -96,7 +96,7 @@ with warnings.catch_warnings(record=True) as caught:
 |---|---|---|
 | `name` | file name | A BSL file has no model name. Import takes `--name`; export does not write one. |
 | `dataset` | model | Model order follows the joins: BSL builds joins in file order, so a join target is written before the model that joins it. |
-| `dataset.source` | `database` + `table` | `a.b.c` <-> `database: [a, b]`, `table: c`; `a.b` <-> `database: a`, `table: b`. A source that cannot be split back the same way keeps `database`/`table` in the stash. |
+| `dataset.source` | `database` + `table` | `a.b.c` <-> `database: [a, b]`, `table: c`; `a.b` <-> `database: a`, `table: b`. The source is read as a dotted identifier: quotes (`"` or `` ` ``) delimit a part and are removed, since BSL passes each name on as written, and import double-quotes a part that is not a plain name (`"my table"`, `"a.b"`). A `database` that cannot come back from a dotted name (a one-element list, an empty part) is kept with `table` in the stash. |
 | `dataset.primary_key` (one field) | `is_entity: true` on that field's dimension | Import derives the key only when it is unambiguous (see [Notes](#notes-and-limitations)). |
 | `field` | dimension | `expr`, `description`. |
 | `field.dimension.is_time` | `is_time_dimension` | Export uses the effective value: an unset `is_time` on a `Date`/`Time`/`DateTime`/`DateTimeTz` field counts as true, as the spec says. |
@@ -286,7 +286,7 @@ it belongs to:
 | Element | Stashed keys |
 |---|---|
 | model (document root) | `profile` (a file-level profile) |
-| dataset | `profile`, `filter`, `database`/`table` (when the source cannot be split back), `extra_dimensions`, `extra_measures`, `extra_calculated_measures`, `extra_joins` (entries that did not translate, verbatim) |
+| dataset | `profile`, `filter`, `database`/`table` (when the dotted source cannot give them back), `extra_dimensions`, `extra_measures`, `extra_calculated_measures`, `extra_joins` (entries that did not translate, verbatim) |
 | field | `is_entity`, `is_event_timestamp`, `is_time_dimension: false`, `smallest_time_grain`, `derived_dimensions`, `metadata` (keys other than `ossie`), `expr` (when not written in the canonical form), `long_form` (written as a mapping with only `expr`), `column_only` (a join key that is not a dimension) |
 | metric | `calculated` (it was a calculated measure), `derived` (it was a measure written over other measures), and `expr`, `long_form`, `metadata` as for a field |
 | relationship | `alias`, `type: null` (the join had no `type`), `how` |
@@ -380,6 +380,17 @@ outside the table: parked on import, dropped with a warning on export.
 - **No model-level slot.** A BSL file has no model name, description or AI context, so
   export drops the model's `description` and `ai_context` with a warning. The name is
   not warned about, since every import supplies one.
+- **Source quoting.** A BSL model has no slot for how a name was quoted. Exporting
+  `"DB"."Orders"` writes `database: DB`, `table: Orders`, which BSL reads as exactly
+  those names; import then writes `DB.Orders`. Export warns whenever the source would
+  not come back as it was written.
+- **The stash never overrides a core field.** Export replays what import stashed only
+  while the Ossie model still says the same thing: a stashed `database`/`table` only
+  while `source` is the one import wrote (otherwise it is dropped with a warning and
+  the source is split), a stashed expression text only while it still gives the
+  expression's SQL, and a stashed `is_entity: false` not at all once the field is the
+  dataset's `primary_key`. A `column_only` field that has since been given a
+  description, datatype or any other attribute is exported as a dimension.
 - **Keys.** BSL marks entity dimensions, not keys, so a composite `primary_key` and all
   `unique_keys` are dropped with a warning. Import derives `primary_key` only from a
   model's single `is_entity` dimension, and only when every join that treats the model

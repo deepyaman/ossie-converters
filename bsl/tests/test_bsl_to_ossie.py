@@ -99,9 +99,30 @@ def test_source_is_dotted_from_database_and_table():
 @pytest.mark.parametrize(
     ("database", "table", "source"),
     [
+        # A part that is not a plain name is quoted, so the source splits back.
+        ('"a.b"', "t", '"a.b".t'),
+        (None, "a.t", '"a.t"'),
+        ('["my db", "s"]', '"my table"', '"my db".s."my table"'),
+        (None, "'say \"hi\"'", '"say ""hi"""'),
+        ("my-project", "t", "my-project.t"),
+        (None, "select", "select"),
+    ],
+)
+def test_a_part_that_needs_quoting_is_quoted_in_the_source(database, table, source):
+    text = f"m:\n  table: {table}\n" + (f"  database: {database}\n" if database else "")
+    model, caught = _import(text)
+    ds = model["datasets"][0]
+    assert ds["source"] == source
+    assert stash_of(ds) == {} and caught == []
+    assert _round_trips(text)
+
+
+@pytest.mark.parametrize(
+    ("database", "table", "source"),
+    [
         ("[a]", "t", "a.t"),          # a one-element list and a string are not the same
-        ('"a.b"', "t", "a.b.t"),       # a dotted part cannot be split back
-        (None, "a.t", "a.t"),          # a dotted table name either
+        ("[]", "t", "t"),             # nor are an empty list and no database
+        ("''", "t", ".t"),          # an empty part has no spelling
     ],
 )
 def test_a_source_that_cannot_be_split_back_keeps_database_and_table(database, table, source):
@@ -110,6 +131,7 @@ def test_a_source_that_cannot_be_split_back_keeps_database_and_table(database, t
     ds = model["datasets"][0]
     assert ds["source"] == source
     assert set(stash_of(ds)) == {"database", "table"}
+    assert _round_trips(text)
 
 
 def test_a_single_entity_becomes_the_primary_key():
