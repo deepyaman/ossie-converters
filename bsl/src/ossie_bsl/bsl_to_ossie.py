@@ -311,8 +311,12 @@ def _convert_dimension(model, name, cfg, dataset_stash, scope):
             stash[key] = extras[key]
     if extras and set(extras) == {"expr"}:
         stash["long_form"] = True
+    translated = field["expression"]
     _restore_metadata(field, extras.get("metadata"), FIELD_METADATA_KEYS, stash,
                       f"{model}.{name}", expr, to_ibis)
+    if stored is None and field["expression"] is translated:
+        for note in scope.notes.get(name, ()):
+            warn(f"{model}.{name}", note)
     if to_ibis(*pick_expression(field["expression"])) != expr:
         stash["expr"] = expr
     field["_stash"] = stash
@@ -427,7 +431,7 @@ def _convert_measures(model, cfg, dataset, dataset_stash, columns):
     # Measure name -> its dataset-scoped SQL, which a measure that names it inlines.
     # `done` holds every measure that converted; one has no SQL to inline only when
     # its stored Ossie expression is in a form a dataset-scoped metric cannot use.
-    sqls, done, refused, derived = {}, set(), {}, {}
+    sqls, done, refused, derived, notes = {}, set(), {}, {}, {}
     for name in measures:
         sql = _stored_measure_sql(measures[name], exprs[name], scope)
         if sql is not None:
@@ -439,7 +443,7 @@ def _convert_measures(model, cfg, dataset, dataset_stash, columns):
                 derived[name] = named
                 continue
             if why is None:
-                sql, why = scope.metric_to_sql(exprs[name])
+                sql, why = scope.metric_to_sql(exprs[name], notes.setdefault(name, []))
         sql, why = _claim(name, sql, why, taken)
         if why is not None:
             refused[name] = why
@@ -461,7 +465,8 @@ def _convert_measures(model, cfg, dataset, dataset_stash, columns):
             else:
                 text = _expr(model, "calculated measure", name, calcs[name])
                 usable = sqls
-            sql, why = scope.calculated_to_sql(text, usable)
+            notes[name] = []
+            sql, why = scope.calculated_to_sql(text, usable, notes[name])
             if why is not None and name in derived:
                 named = ", ".join(f"`{n}`" for n in sorted(derived[name]))
                 why = (f"it names the measure {named}, and a measure that names "
@@ -493,7 +498,7 @@ def _convert_measures(model, cfg, dataset, dataset_stash, columns):
                 continue
             metric, model_scoped = _convert_measure(
                 model, name, mcfg, sqls.get(name), done, scope, calculated=calculated,
-                derived=name in derived and not calculated)
+                derived=name in derived and not calculated, notes=notes.get(name, ()))
             (lifted if model_scoped else local).append(metric)
     return local, lifted
 
@@ -534,7 +539,7 @@ def _expr(model, kind, name, cfg):
 
 
 def _convert_measure(model, name, cfg, sql, measures, scope, *, calculated,
-                     derived=False):
+                     derived=False, notes=()):
     """Build the metric for a measure. `sql` is None only for a measure whose stored
     Ossie expression is current, which `_restore_metadata` then puts in place;
     `measures` names the measures of the model that converted."""
@@ -542,6 +547,7 @@ def _convert_measure(model, name, cfg, sql, measures, scope, *, calculated,
     expr, description, extras = _entry(model, kind, name, cfg, MEASURE_KEYS)
     extras = extras or {}
     metric = {"name": name, "expression": expression_of(sql)}
+    translated = metric["expression"]
     if description is not None:
         metric["description"] = _text(description, f"{kind} '{model}.{name}' description")
     stash = {}
@@ -570,6 +576,9 @@ def _convert_measure(model, name, cfg, sql, measures, scope, *, calculated,
                                 f"{model}.{name}", expr,
                                 model_to_ibis if model_scoped else to_ibis)
     model_scoped = model_scoped and current
+    if metric["expression"] is translated:
+        for note in notes:
+            warn(f"{model}.{name}", note)
     if not model_scoped:
         if calculated:
             stash["calculated"] = True

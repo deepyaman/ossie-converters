@@ -168,7 +168,7 @@ directions:
 |---|---|
 | column `amount`, `orders.amount`, `"odd name"` | `_.amount`, `_["odd name"]` |
 | `+ - * /`, unary `-`, `AND OR NOT`, `= <> < <= > >=` | the same operators (`&`, `\|`, `~`, `==`, `!=`) |
-| `a \|\| b` | `a + b` (import writes `\|\|` only when an operand is visibly a string) |
+| `a \|\| b`, `CONCAT(a, b)` | `a + b` (on import `+` is `\|\|` or addition by its operands: see below) |
 | `x IS NULL`, `x IS NOT NULL` | `.isnull()`, `.notnull()` (and `== None` / `!= None` on import) |
 | `x IN (1, 2)`, `x NOT IN (...)` | `.isin([1, 2])`, `.notin([...])` |
 | `x BETWEEN a AND b`, `x LIKE 'p%'` | `.between(a, b)`, `.like('p%')` |
@@ -182,6 +182,7 @@ directions:
 | `CAST(x AS BIGINT / DOUBLE / DECIMAL / VARCHAR / BOOLEAN / DATE / TIMESTAMP / TIME)` | `.cast('int64' / 'float64' / ...)` |
 | `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)` | `_.count()`, `_.x.count()`, `_.x.nunique()` |
 | `SUM`, `AVG`, `MIN`, `MAX`, `MEDIAN` | `.sum()`, `.mean()`, `.min()`, `.max()`, `.median()` |
+| `SUM(CAST(c AS INT))`, `AVG(CAST(c AS INT))` for a condition `c` | `c.cast('int64').sum()`; import writes the cast for `c.sum()`, `c.mean()`, `c.std()`, `c.var()` |
 | `APPROX_COUNT_DISTINCT` | `.approx_nunique()` |
 | `STDDEV` / `STDDEV_POP`, `VARIANCE` / `VAR_POP` | `.std()` / `.std(how='pop')`, `.var()` / `.var(how='pop')` |
 
@@ -192,7 +193,27 @@ weekdays from Monday = 0, SQL engines disagree), `EXTRACT(WEEK ...)` in a `BIGQU
 expression (BigQuery counts weeks from Sunday; its `ISOWEEK` is what Ibis computes),
 `IN` over columns, method calls on
 constants, expressions that read no column, and on import `_.all(...)`, lambdas,
-`ibis.*` calls, struct field access, and keyword arguments to `.round()`.
+`ibis.*` calls, struct field access, keyword arguments to `.round()`, and `.min()`,
+`.max()` or `.median()` of a condition (Ibis computes a logical AND or OR, which Ossie
+SQL has no aggregate for).
+
+Two things in an Ibis expression depend on column types, which a BSL file does not
+carry, so import decides them from the expression itself:
+
+- **`+` is addition or concatenation.** It is `||` when an operand is visibly a string
+  (a string literal, a string method, a cast to string, a `coalesce`, `nullif` or
+  `ifelse` over one) or the result is used as one (`.upper()`, `== 'x'`), and addition
+  when an operand or the use is visibly numeric (`_.a + 1`, `(_.a + _.b).sum()`). When
+  nothing says, as in `full_name: _.first + _.last`, it is written as addition and
+  **warned about**: over string columns the SQL is wrong. Writing
+  `_.first + '' + _.last`, or any string literal in the chain, settles it.
+- **An aggregate of a condition.** Ibis sums and averages a boolean as an integer, on
+  every backend; no SQL engine sums one. Where the aggregated value is visibly a
+  condition (a comparison, `&`, `|`, `~`, `.isnull()`, `.isin()`, `.between()`,
+  `.like()`, a string predicate, a cast to boolean, or a dimension that is one), import
+  writes `SUM(CAST(delay > 15 AS INT))`, which also keeps Ibis's handling of NULL (a
+  row where the condition is unknown is not counted). A bare boolean *column* cannot be
+  told from a number: `_.is_late.sum()` over a column is written `SUM(source.is_late)`.
 
 Where the two sides differ in meaning, the translation follows BSL, because the BSL
 side is what runs:
@@ -204,6 +225,15 @@ side is what runs:
   the Ossie spec defines `TRIM` to do. Some engines remove only spaces.
 - **APPROX_COUNT_DISTINCT:** on backends without an approximate count (Postgres),
   Ibis computes an exact count.
+- **CONCAT:** the spec does not say what `CONCAT` does with NULL. Ibis `+` returns NULL
+  when any part is NULL, as `||` does and as `CONCAT` does on Snowflake, BigQuery and
+  Databricks. On Postgres, DuckDB and SQL Server `CONCAT` treats NULL as an empty
+  string, so there the exported dimension is NULL where the SQL was not.
+- **ROUND:** the spec rounds a tie away from zero. Ibis `.round()` is the backend's
+  `ROUND`, which on some engines rounds a floating-point tie to even.
+- **Bitwise operators:** `&`, `|` and `~` are read as `AND`, `OR` and `NOT`, which is
+  what they are on booleans. On integer columns Ibis computes bitwise operations, and
+  the imported SQL means something else; a file cannot show which it is.
 
 When re-translating an exported expression would not reproduce the original Ossie text
 (`EXTRACT(YEAR FROM x)` comes back as `YEAR(x)`, a field reference comes back as the

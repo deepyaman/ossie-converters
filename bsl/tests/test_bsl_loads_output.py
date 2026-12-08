@@ -439,12 +439,26 @@ NAME_MODELS = {
         "dimensions": {"carrier": "_.carrier", "is_delayed": "_.dep_delay > 15",
                        "delay_hours": "_.dep_delay / 60",
                        "bucket": "_.delay_hours.floor()"},
-        "measures": {"delayed": "_.is_delayed.cast('int64').sum()",
+        "measures": {"delayed": "_.is_delayed.sum()",
                      "hours": "_.delay_hours.sum()", "buckets": "_.bucket.nunique()",
                      "carriers": "_.carrier.nunique()", "longest": "_.dep_delay.max()"}}),
     "a dimension that reads its own column": (SALES, {
         "dimensions": {"amount": "_.amount - _.discount", "twice": "_.amount * 2"},
         "measures": {"gross": "_.amount.sum()", "doubled": "_.twice.sum()"}}),
+    "an aggregate of a condition, over rows where it is unknown": (
+        {"dep_delay": [30, 0, 120, None, None]}, {
+            "dimensions": {"late": "_.dep_delay > 15"},
+            "measures": {"n_late": "(_.dep_delay > 15).sum()",
+                         "share_late": "(_.dep_delay > 15).mean()",
+                         "n_late_by_name": "_.late.sum()",
+                         "share_late_by_name": "_.late.mean()",
+                         "n_known": "(_.dep_delay > 15).count()"}}),
+    "a concatenation": (
+        {"first": ["ada", "bo", None], "last": ["x", None, "z"]}, {
+            "dimensions": {"full": "_.first + ' ' + _.last"},
+            "measures": {"longest": "(_.first + ' ' + _.last).length().max()",
+                         "names": "_.full.nunique()",
+                         "padded": "(_.first.coalesce('') + _.last).count()"}}),
     "measures over measures": (SALES, {
         "dimensions": {"d": "_.discount"},
         "measures": {"average": "_.total / _.n", "total": "_.amount.sum()",

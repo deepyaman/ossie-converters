@@ -78,6 +78,8 @@ class DimensionScope:
     def __init__(self, dimensions, columns=()):
         self.exprs = dimensions
         self.columns = frozenset(columns)
+        # Dimension name -> what its text alone could not settle (see ibis_to_sql).
+        self.notes = {}
         self._built = {}
         self._active = []
 
@@ -94,9 +96,11 @@ class DimensionScope:
     def _build(self, name):
         if name not in self._built:
             self._active.append(name)
+            notes = self.notes[name] = []
             try:
                 self._built[name] = ibis_to_sql.build(
-                    self.exprs[name], columns=lambda ref: self._reference(name, ref))
+                    self.exprs[name], columns=lambda ref: self._reference(name, ref),
+                    notes=notes)
             finally:
                 self._active.pop()
         return self._built[name]
@@ -277,7 +281,9 @@ class DatasetScope:
             raise ibis_to_sql.Untranslatable(
                 f"it names the dimension `{name}`, which was not translated")
         if name in self.trees and not known:
-            return ibis_to_sql.column(name)
+            # The field's expression says whether it is, say, a condition, which
+            # decides how an aggregate over it is written.
+            return ibis_to_sql.column(name, kind=ibis_to_sql.kind_of(self.trees[name]))
         if self.passes_through(name):
             return ibis_to_sql.column(name)
         if self.source_shadowed:
@@ -286,17 +292,17 @@ class DatasetScope:
                 f"'{SOURCE_QUALIFIER}' hides the source.column form")
         return ibis_to_sql.column(name, SOURCE_QUALIFIER)
 
-    def metric_to_sql(self, text):
+    def metric_to_sql(self, text, notes=None):
         """Translate a BSL measure on this model to a dataset-scoped metric."""
-        return ibis_to_sql.translate(text, columns=self.column)
+        return ibis_to_sql.translate(text, columns=self.column, notes=notes)
 
     @staticmethod
-    def calculated_to_sql(text, measures):
+    def calculated_to_sql(text, measures, notes=None):
         """Translate a BSL calculated measure, inlining the measures it names.
         `measures` maps each usable measure name to its SQL."""
         trees = {name: sql_to_ibis.parse_sql(sql, DIALECT_ANSI)
                  for name, sql in measures.items()}
-        return ibis_to_sql.translate(text, measures=trees, calculated=True)
+        return ibis_to_sql.translate(text, measures=trees, calculated=True, notes=notes)
 
     # -- model-scoped metrics over this dataset's metrics ---------------------
     def calculated_to_ibis(self, sql, dialect, metrics):

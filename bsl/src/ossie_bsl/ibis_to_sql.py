@@ -33,13 +33,22 @@ What is refused
 /`not`/`if`/`in`/`is`, chained comparisons (`1 < _.a < 2`), and any method or keyword
 argument not in `METHODS`.
 
-String concatenation
---------------------
-Ibis spells concatenation `+`, like addition. Without column types the two cannot be
-told apart, so `+` becomes `||` only when an operand is visibly a string (a string
-literal, or the result of a string function or of another concatenation); `_.a + _.b`
-over two string columns is read as addition. Export keeps the original SQL whenever
-the trip back does not reproduce it, so an Ossie `||` survives a round trip.
+Addition and concatenation
+--------------------------
+Ibis spells concatenation `+`, like addition, and tells them apart by column type,
+which a BSL file does not carry. So `+` is decided by what is around it: it is `||`
+when an operand is visibly a string (a string literal, a string function, a cast to
+string, a `coalesce`/`nullif`/`ifelse` over one) or the result is used as one
+(`.upper()`, `== 'x'`), and addition when an operand or the use is visibly numeric.
+When neither says, as in `_.a + _.b` alone, it is written as addition and reported
+through `notes`, so the importer can warn: over two string columns the SQL is wrong.
+
+Aggregates of a condition
+-------------------------
+Ibis sums or averages a boolean by casting it to an integer; SQL engines have no
+`SUM` or `AVG` of a boolean. Where the aggregated value is visibly a condition the
+cast is written (`SUM(CAST(a > 1 AS INT))`). A bare boolean column cannot be told from
+a number, and is written without one.
 """
 
 from __future__ import annotations
@@ -121,7 +130,26 @@ _ARITH = {
 # SQL precedence, lowest to highest, for inserting parentheses into a built tree.
 _S_OR, _S_AND, _S_NOT, _S_CMP, _S_ADD, _S_MUL, _S_NEG, _S_ATOM = range(8)
 
-_STRING_FUNCS = (exp.DPipe, exp.Lower, exp.Upper, exp.Trim, exp.Substring)
+# What kind of value a built node is, where the node itself says: enough to tell
+# addition from concatenation and a condition from a number.
+_STRING, _NUMBER, _BOOLEAN, _OTHER = "string", "number", "boolean", "other"
+_STRING_NODES = (exp.DPipe, exp.Lower, exp.Upper, exp.Trim, exp.Substring)
+_NUMBER_NODES = (exp.Sub, exp.Mul, exp.Div, exp.Mod, exp.Neg, exp.Abs, exp.Round,
+                 exp.Floor, exp.Ceil, exp.Length, exp.Extract, exp.Year, exp.Quarter,
+                 exp.Month, exp.Day, exp.Hour, exp.Minute, exp.Second, exp.Count,
+                 exp.Sum, exp.Avg, exp.Stddev, exp.StddevPop, exp.Variance)
+_BOOLEAN_NODES = (exp.EQ, exp.NEQ, exp.LT, exp.LTE, exp.GT, exp.GTE, exp.And, exp.Or,
+                  exp.Not, exp.Is, exp.In, exp.Between, exp.Like, exp.Boolean,
+                  exp.StartsWith, exp.EndsWith, exp.Contains)
+_NUMBER_FUNCTIONS = frozenset({"VAR_POP", "APPROX_COUNT_DISTINCT"})
+_STRING_TYPES = (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT,
+                 exp.DataType.Type.CHAR)
+_NUMBER_TYPES = (exp.DataType.Type.BIGINT, exp.DataType.Type.INT,
+                 exp.DataType.Type.DOUBLE, exp.DataType.Type.DECIMAL)
+# Marks an addition whose operands do not say whether they are numbers or strings.
+_UNDECIDED = "undecided_plus"
+# The kind of a column reference, when whoever resolved the name knows it.
+_KIND = "kind"
 
 
 class Untranslatable(Exception):
@@ -161,10 +189,15 @@ def identifier(name):
     return exp.Identifier(this=name, quoted=_needs_quotes(name))
 
 
-def column(name, qualifier=None):
-    """A column reference, quoted only where it must be."""
-    return exp.Column(this=identifier(name),
+def column(name, qualifier=None, kind=None):
+    """A column reference, quoted only where it must be. `kind` is `kind_of` the
+    expression behind the name, when the caller knows it (a metric naming a computed
+    field)."""
+    node = exp.Column(this=identifier(name),
                       table=identifier(qualifier) if qualifier else None)
+    if kind is not None:
+        node.meta[_KIND] = kind
+    return node
 
 
 def parse_ibis(text):
@@ -181,7 +214,7 @@ def parse_ibis(text):
             raise Untranslatable(f"invalid Python syntax: {e.msg}") from None
 
 
-def translate(text, *, columns=None, measures=None, calculated=False):
+def translate(text, *, columns=None, measures=None, calculated=False, notes=None):
     """Translate one BSL expression to SQL.
 
     `columns` maps a name to the sqlglot node that refers to it; the default is the
@@ -191,13 +224,17 @@ def translate(text, *, columns=None, measures=None, calculated=False):
     `measures` maps each measure name to the sqlglot tree of its SQL, which is
     inlined (an Ossie metric cannot refer to another), and an unknown name is refused.
 
+    `notes`, when given, is a list that receives a sentence for each reading the
+    text alone could not settle (see "Addition and concatenation" above).
+
     Returns `(sql, None)`, or `(None, reason)` when the expression is refused.
     """
-    tree, why = build(text, columns=columns, measures=measures, calculated=calculated)
+    tree, why = build(text, columns=columns, measures=measures, calculated=calculated,
+                      notes=notes)
     return (render(tree), None) if why is None else (None, why)
 
 
-def build(text, *, columns=None, measures=None, calculated=False):
+def build(text, *, columns=None, measures=None, calculated=False, notes=None):
     """`translate`, returning the sqlglot tree rather than its SQL."""
     try:
         tree = parse_ibis(text)
@@ -205,6 +242,8 @@ def build(text, *, columns=None, measures=None, calculated=False):
         node = builder.value(tree.body)
         if not _references_table(node):
             raise Untranslatable("expression references no column")
+        if notes is not None:
+            notes.extend(_undecided_notes(node))
         return node, None
     except Untranslatable as e:
         return None, str(e)
@@ -359,17 +398,28 @@ class _Builder:
             return exp.And(this=_wrap(left, _S_AND), expression=_wrap(right, _S_AND + 1))
         if op is ast.BitOr:
             return exp.Or(this=_wrap(left, _S_OR), expression=_wrap(right, _S_OR + 1))
-        if op is ast.Add and (_is_string(left) or _is_string(right)):
-            return exp.DPipe(this=_wrap(left, _S_ADD), expression=_wrap(right, _S_ADD + 1),
-                             safe=None)
         if op not in _ARITH:
             raise Untranslatable(f"operator {type(node.op).__name__} has no SQL translation")
-        prec = _S_ADD if op in (ast.Add, ast.Sub) else _S_MUL
-        return _ARITH[op](this=_wrap(left, prec), expression=_wrap(right, prec + 1))
+        if op is not ast.Add:
+            left, right = _used_as(left, _NUMBER), _used_as(right, _NUMBER)
+            prec = _S_ADD if op is ast.Sub else _S_MUL
+            return _ARITH[op](this=_wrap(left, prec), expression=_wrap(right, prec + 1))
+        kinds = {_kind(left), _kind(right)} - {None}
+        if _STRING in kinds:
+            left, right = _used_as(left, _STRING), _used_as(right, _STRING)
+            return exp.DPipe(this=_wrap(left, _S_ADD), expression=_wrap(right, _S_ADD + 1),
+                             safe=None)
+        if kinds:
+            left, right = _used_as(left, _NUMBER), _used_as(right, _NUMBER)
+        added = exp.Add(this=_wrap(left, _S_ADD), expression=_wrap(right, _S_ADD + 1))
+        if not kinds:
+            added.meta[_UNDECIDED] = True
+        return added
 
     def visit_UnaryOp(self, node):
         operand = self.value(node.operand)
         if isinstance(node.op, ast.USub):
+            operand = _used_as(operand, _NUMBER)
             if isinstance(operand, exp.Literal) and not operand.is_string:
                 return exp.Neg(this=operand)
             # `--x` would start a SQL comment, so a negated negation is parenthesised.
@@ -397,6 +447,8 @@ class _Builder:
             subject = left if isinstance(right, exp.Null) else right
             test = exp.Is(this=_wrap(subject, _S_CMP + 1), expression=exp.Null())
             return exp.Not(this=test) if op is ast.NotEq else test
+        # Each side is the kind of value the other visibly is.
+        left, right = _used_as(left, _kind(right)), _used_as(right, _kind(left))
         return _COMPARE[op](this=_wrap(left, _S_CMP + 1), expression=_wrap(right, _S_CMP + 1))
 
     # -- method calls --------------------------------------------------------
@@ -454,6 +506,15 @@ class _Builder:
                 raise Untranslatable(f".{name}(how={how!r}) has no SQL translation")
         if args or kwargs:
             raise Untranslatable(f".{name}() with arguments has no SQL translation")
+        if name in _NUMERIC_AGGREGATES:
+            arg = _used_as(arg, _NUMBER)
+            if _kind(arg) == _BOOLEAN:
+                # Ibis aggregates a condition as an integer, on every backend.
+                arg = exp.Cast(this=arg, to=exp.DataType.build("INT"))
+        elif name in ("min", "max", "median") and _kind(arg) == _BOOLEAN:
+            raise Untranslatable(
+                f".{name}() of a condition (Ibis computes a logical AND or OR, which "
+                "Ossie SQL has no aggregate for)")
         if name == "count":
             return exp.Count(this=arg)
         if name == "nunique":
@@ -486,6 +547,10 @@ class _Builder:
         return args
 
     def scalar(self, name, recv, args, kwargs):
+        if name in _STRING_METHODS:
+            recv = _used_as(recv, _STRING)
+        elif name in _NUMBER_METHODS:
+            recv = _used_as(recv, _NUMBER)
         if name in _EXTRACT_FUNCS or name in _UNARY_FUNCS:
             self.positional(name, args, kwargs, 0, 0)
             cls = _EXTRACT_FUNCS.get(name) or _UNARY_FUNCS[name]
@@ -561,14 +626,85 @@ def _cast_type(dtype):
     return exp.DataType.build(target)
 
 
-def _is_string(node):
-    if isinstance(node, exp.Literal):
-        return node.is_string
+_NUMERIC_AGGREGATES = frozenset({"sum", "mean", "std", "var"})
+_STRING_METHODS = frozenset({"lower", "upper", "length", "strip", "substr",
+                             "startswith", "endswith", "contains", "like"})
+_NUMBER_METHODS = frozenset({"abs", "round", "floor", "ceil"})
+
+
+def kind_of(tree):
+    """What kind of value a SQL expression visibly is ("string", "number", "boolean",
+    "other"), or None when only column types could say."""
+    return None if tree is None else _kind(tree)
+
+
+def _kind(node):
     if isinstance(node, exp.Paren):
-        return _is_string(node.this)
+        return _kind(node.this)
+    if isinstance(node, exp.Column):
+        return node.meta.get(_KIND)
+    if isinstance(node, exp.Literal):
+        return _STRING if node.is_string else _NUMBER
     if isinstance(node, exp.Cast):
-        return node.to.this in (exp.DataType.Type.VARCHAR, exp.DataType.Type.TEXT)
-    return isinstance(node, _STRING_FUNCS)
+        target = node.to.this
+        if target in _STRING_TYPES:
+            return _STRING
+        if target in _NUMBER_TYPES:
+            return _NUMBER
+        return _BOOLEAN if target == exp.DataType.Type.BOOLEAN else _OTHER
+    if isinstance(node, exp.Add):
+        return None if node.meta.get(_UNDECIDED) else _NUMBER
+    if isinstance(node, _STRING_NODES):
+        return _STRING
+    if isinstance(node, _NUMBER_NODES):
+        return _NUMBER
+    if isinstance(node, _BOOLEAN_NODES):
+        return _BOOLEAN
+    if isinstance(node, exp.Anonymous):
+        name = node.name.upper()
+        if name in _SPEC_SPELLING.values():
+            return _BOOLEAN
+        return _NUMBER if name in _NUMBER_FUNCTIONS else _OTHER
+    if isinstance(node, (exp.Min, exp.Max, exp.Median)):
+        return _kind(node.this)
+    if isinstance(node, exp.Coalesce):
+        return _first_kind([node.this, *node.expressions])
+    if isinstance(node, exp.Nullif):
+        return _first_kind([node.this, node.expression])
+    if isinstance(node, exp.Case):
+        return _first_kind([*(branch.args["true"] for branch in node.args["ifs"]),
+                            node.args.get("default")])
+    return None
+
+
+def _first_kind(nodes):
+    return next((kind for kind in map(_kind, nodes) if kind is not None), None)
+
+
+def _used_as(node, kind):
+    """`node`, now that its use shows it is a `kind`: an addition left undecided
+    becomes a concatenation when it is used as a string, and is settled as an addition
+    when it is used as anything else. With no `kind` it is returned as it is."""
+    if kind is None:
+        return node
+    if isinstance(node, exp.Paren):
+        node.set("this", _used_as(node.this, kind))
+        return node
+    if isinstance(node, exp.Add) and node.meta.get(_UNDECIDED):
+        del node.meta[_UNDECIDED]
+        left, right = _used_as(node.this, kind), _used_as(node.expression, kind)
+        if kind == _STRING:
+            return exp.DPipe(this=left, expression=right, safe=None)
+        node.set("this", left)
+        node.set("expression", right)
+    return node
+
+
+def _undecided_notes(tree):
+    return [
+        f"`{render(node)}` is read as addition; over string columns Boring Semantic "
+        "Layer concatenates, and a file does not say which these are"
+        for node in tree.find_all(exp.Add) if node.meta.get(_UNDECIDED)]
 
 
 _REFUSED_NODES = {

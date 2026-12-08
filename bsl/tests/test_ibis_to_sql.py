@@ -104,6 +104,84 @@ TABLE = [
 ]
 
 
+# An aggregate of a condition. Ibis counts the rows where it holds by casting it to an
+# integer (and so ignores the rows where it is NULL); SQL has no SUM or AVG of a boolean.
+BOOLEAN_AGGREGATES = [
+    ("(_.a > 1).sum()", "SUM(CAST(a > 1 AS INT))"),
+    ("(_.a > 1).mean()", "AVG(CAST(a > 1 AS INT))"),
+    ("((_.a > 1) & (_.b < 2)).sum()", "SUM(CAST(a > 1 AND b < 2 AS INT))"),
+    ("(~_.flag).sum()", "SUM(CAST(NOT flag AS INT))"),
+    ("_.s.isnull().sum()", "SUM(CAST(s IS NULL AS INT))"),
+    ("_.a.isin([1, 2]).mean()", "AVG(CAST(a IN (1, 2) AS INT))"),
+    ("_.a.between(1, 2).sum()", "SUM(CAST(a BETWEEN 1 AND 2 AS INT))"),
+    ("_.s.like('x%').sum()", "SUM(CAST(s LIKE 'x%' AS INT))"),
+    ("_.s.startswith('x').mean()", "AVG(CAST(STARTSWITH(s, 'x') AS INT))"),
+    ("_.x.cast('boolean').sum()", "SUM(CAST(CAST(x AS BOOLEAN) AS INT))"),
+    ("(_.a > 1).std()", "STDDEV(CAST(a > 1 AS INT))"),
+    ("(_.a > 1).var(how='pop')", "VAR_POP(CAST(a > 1 AS INT))"),
+    # Counting is the same on a boolean as on anything else.
+    ("(_.a > 1).count()", "COUNT(a > 1)"),
+    # A branch of a conditional is not a condition.
+    ("(_.a > 1).ifelse(_.x, 0).sum()", "SUM(CASE WHEN a > 1 THEN x ELSE 0 END)"),
+]
+
+# `+` is addition or concatenation; which is decided by what is around it.
+PLUS = [
+    ("_.first + ' ' + _.last", "first || ' ' || last"),
+    ("_.first + _.last + 'x'", "first || last || 'x'"),
+    ("'x' + (_.first + _.last)", "'x' || (first || last)"),
+    ("_.first.coalesce('') + _.last", "COALESCE(first, '') || last"),
+    ("_.first + _.flag.ifelse('y', 'n')", "first || CASE WHEN flag THEN 'y' ELSE 'n' END"),
+    ("_.first.nullif('') + _.last", "NULLIF(first, '') || last"),
+    ("(_.first + _.last).upper()", "UPPER(first || last)"),
+    ("(_.first + _.last).length()", "LENGTH(first || last)"),
+    ("(_.first + _.last).startswith('a')", "STARTSWITH(first || last, 'a')"),
+    ("(_.first + _.last) == 'ab'", "first || last = 'ab'"),
+    ("(_.first + _.last).like('a%')", "first || last LIKE 'a%'"),
+    ("_.a + 1", "a + 1"),
+    ("_.a + _.b + 1", "a + b + 1"),
+    ("(_.a + _.b) * 2", "(a + b) * 2"),
+    ("(_.a + _.b) / _.c", "(a + b) / c"),
+    ("_.a + _.b - _.c", "a + b - c"),
+    ("(_.a + _.b).sum()", "SUM(a + b)"),
+    ("(_.a + _.b).abs()", "ABS(a + b)"),
+    ("(_.a + _.b) > 5", "a + b > 5"),
+    ("_.a + _.x.round()", "a + ROUND(x)"),
+    ("_.a + _.s.length()", "a + LENGTH(s)"),
+]
+
+
+@pytest.mark.parametrize(("ibis", "sql"), BOOLEAN_AGGREGATES + PLUS)
+def test_what_an_operator_means_follows_from_its_operands(ibis, sql):
+    notes = []
+    assert translate(ibis, notes=notes) == (sql, None)
+    assert notes == []
+
+
+@pytest.mark.parametrize(
+    ("ibis", "sql", "operands"),
+    [
+        ("_.first + _.last", "first + last", "`first + last`"),
+        ("(_.a + _.b).max()", "MAX(a + b)", "`a + b`"),
+        ("_.a + _.b.coalesce(_.c)", "a + COALESCE(b, c)", "`a + COALESCE(b, c)`"),
+        ("(_.a + _.b).cast('string')", "CAST(a + b AS VARCHAR)", "`a + b`"),
+    ],
+)
+def test_a_plus_between_operands_of_unknown_type_is_noted(ibis, sql, operands):
+    """A file has no column types. Addition is the reading, and the caller is told."""
+    notes = []
+    assert translate(ibis, notes=notes) == (sql, None)
+    assert len(notes) == 1
+    assert operands in notes[0] and "read as addition" in notes[0]
+
+
+@pytest.mark.parametrize("ibis", ["(_.a > 1).min()", "(_.a > 1).max()",
+                                  "_.s.isnull().median()"])
+def test_the_extreme_of_a_condition_is_refused(ibis):
+    sql, why = translate(ibis)
+    assert sql is None and "of a condition" in why
+
+
 @pytest.mark.parametrize(("ibis", "sql"), TABLE)
 def test_a_tabled_shape_is_translated(ibis, sql):
     assert _t(ibis) == (sql, None)

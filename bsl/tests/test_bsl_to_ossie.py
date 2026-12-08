@@ -244,6 +244,51 @@ orders:
     assert _round_trips(text)
 
 
+def test_a_plus_the_file_cannot_settle_is_warned_about():
+    text = """
+people:
+  table: people
+  dimensions:
+    full_name: _.first + _.last
+    label: _.first + ' ' + _.last
+    age_next: _.age + 1
+  measures:
+    longest: (_.first + _.last).max()
+    total: (_.a + _.b).sum()
+"""
+    model, caught = _import(text)
+    assert sorted(caught) == [
+        "[people.full_name] `first + last` is read as addition; over string columns "
+        "Boring Semantic Layer concatenates, and a file does not say which these are",
+        "[people.longest] `source.first + source.last` is read as addition; over "
+        "string columns Boring Semantic Layer concatenates, and a file does not say "
+        "which these are",
+    ]
+    fields = by_name(model["datasets"][0]["fields"])
+    assert expr_of(fields["label"]) == "first || ' ' || last"
+    assert _round_trips(text)
+
+
+def test_an_aggregate_of_a_condition_counts_it_as_an_integer():
+    text = """
+flights:
+  table: flights
+  dimensions:
+    late: _.delay > 15
+  measures:
+    n_late: (_.delay > 15).sum()
+    share_late: (_.delay > 15).mean()
+    n_late_too: _.late.sum()
+"""
+    model, caught = _import(text)
+    assert caught == []
+    metrics = by_name(model["datasets"][0]["metrics"])
+    assert expr_of(metrics["n_late"]) == "SUM(CAST(source.delay > 15 AS INT))"
+    assert expr_of(metrics["share_late"]) == "AVG(CAST(source.delay > 15 AS INT))"
+    assert expr_of(metrics["n_late_too"]) == "SUM(CAST(late AS INT))"
+    assert _round_trips(text)
+
+
 # -- what a name means -----------------------------------------------------------
 # BSL reads `_.name` as a table column when there is one, then (in a measure) as a
 # measure, then as a dimension; test_bsl_loads_output.py pins that against BSL itself.
@@ -276,7 +321,8 @@ def test_a_measure_over_a_computed_dimension_names_the_field():
     model, caught = _import(DELAYS)
     assert caught == []
     metrics = by_name(model["datasets"][0]["metrics"])
-    assert expr_of(metrics["delayed_flights"]) == "SUM(is_delayed)"
+    # The dimension is a condition, which Ibis sums as an integer.
+    assert expr_of(metrics["delayed_flights"]) == "SUM(CAST(is_delayed AS INT))"
     assert expr_of(metrics["total_delay_hours"]) == "SUM(delay_hours)"
     # A pass-through dimension is the column; a name with no dimension is a column.
     assert expr_of(metrics["carriers"]) == "COUNT(DISTINCT carrier)"
@@ -299,11 +345,11 @@ t:
   dimensions:
     c: _.b - 1
     b: _.a * 2
-    a: _.x + _.y
+    a: _.x - _.y
 """
     model, caught = _import(text)
     assert caught == []
-    assert expr_of(by_name(model["datasets"][0]["fields"])["c"]) == "(x + y) * 2 - 1"
+    assert expr_of(by_name(model["datasets"][0]["fields"])["c"]) == "(x - y) * 2 - 1"
     assert _round_trips(text)
 
 
