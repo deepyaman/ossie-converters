@@ -312,8 +312,10 @@ it belongs to:
 | metric | `calculated` (it was a calculated measure), `derived` (it was a measure written over other measures), and `expr`, `long_form`, `metadata` as for a field |
 | relationship | `alias`, `type: null` (the join had no `type`), `how` |
 
-`data` also carries `_v`, the stash layout version. Values must be JSON, so a date or a
-non-finite float in BSL `metadata` is stored as a string.
+`data` also carries `_v`, the stash layout version. Values must be JSON, which has no
+date and no NaN, while YAML reads an unquoted `2024-01-31` as a date and `.nan` as a
+float. Such a value in BSL `metadata` is stored as `{__ossie_bsl__: date, v: "2024-01-31"}`
+(or `datetime`, `time`, `float`) and comes back as the value it was.
 
 In the other direction, Ossie-only attributes ride in `metadata.ossie` on the BSL
 dimension or measure: `label`, `display_name`, `datatype`, `ai_context`, `dimension`,

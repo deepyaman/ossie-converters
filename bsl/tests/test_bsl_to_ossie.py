@@ -772,11 +772,52 @@ def test_malformed_input_is_a_conversion_error(text, message):
         convert_bsl_to_ossie(text)
 
 
-def test_stashed_values_are_json_representable():
-    # `nonportable_extensions` data must be JSON: the validator rejects a date or a
-    # non-finite float, both of which YAML can hold in BSL's free-form metadata.
+def test_stashed_values_are_json_representable_and_keep_their_type():
+    """`nonportable_extensions` data must be JSON: the validator rejects a date or a
+    non-finite float, both of which YAML can hold in BSL's free-form metadata. They
+    are stored under a tag that names the type, and come back as what they were."""
+    import datetime
+    import json
+    import math
+
+    from ossie_bsl import convert_ossie_to_bsl
+
     text = ("m:\n  table: t\n  dimensions:\n    d:\n      expr: _.d\n"
-            "      metadata: {since: 2024-01-31, ratio: .nan, cap: .inf}\n")
+            "      metadata: {since: 2024-01-31, at: 2024-01-31 09:30:00, ratio: .nan,\n"
+            "                 cap: .inf, floor: -.inf, steps: [2024-02-01, 1.5]}\n")
     model, _ = _import(text)
-    assert stash_of(model["datasets"][0]["fields"][0]) == {
-        "metadata": {"since": "2024-01-31", "ratio": ".nan", "cap": ".inf"}}
+    stash = stash_of(model["datasets"][0]["fields"][0])
+    json.dumps(stash, allow_nan=False)
+    assert stash["metadata"]["since"] == {"__ossie_bsl__": "date", "v": "2024-01-31"}
+    assert stash["metadata"]["ratio"] == {"__ossie_bsl__": "float", "v": "nan"}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        back = convert_ossie_to_bsl(convert_bsl_to_ossie(text, model_name="m"))
+    assert "since: 2024-01-31\n" in back and "ratio: .nan\n" in back
+    metadata = parse(back)["m"]["dimensions"]["d"]["metadata"]
+    assert metadata["since"] == datetime.date(2024, 1, 31)
+    assert metadata["at"] == datetime.datetime(2024, 1, 31, 9, 30)
+    assert math.isnan(metadata["ratio"])
+    assert (metadata["cap"], metadata["floor"]) == (math.inf, -math.inf)
+    assert metadata["steps"] == [datetime.date(2024, 2, 1), 1.5]
+
+
+def test_a_malformed_typed_stash_value_is_a_conversion_error():
+    from ossie_bsl import convert_ossie_to_bsl
+
+    def export(value):
+        return convert_ossie_to_bsl(
+            "version: 0.3.0.dev0\nname: m\ndatasets:\n- name: t\n  source: t\n"
+            "  fields:\n  - name: d\n    expression: {sql: d}\n"
+            "    nonportable_extensions:\n    - vendor_name: BORING_SEMANTIC_LAYER\n"
+            f"      data: {{_v: 1, metadata: {{k: {value}}}}}\n")
+
+    with pytest.raises(ConversionError, match="malformed date: 'soon'"):
+        export("{__ossie_bsl__: date, v: soon}")
+    with pytest.raises(ConversionError, match="malformed float"):
+        export("{__ossie_bsl__: float, v: big}")
+    # A mapping that only resembles a tag is the user's own metadata.
+    out = parse(export("{__ossie_bsl__: colour, v: red}"))
+    assert out["t"]["dimensions"]["d"]["metadata"]["k"] == {
+        "__ossie_bsl__": "colour", "v": "red"}

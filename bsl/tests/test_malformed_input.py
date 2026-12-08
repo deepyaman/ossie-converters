@@ -62,7 +62,13 @@ REPLACEMENTS = {
 
 # The same kinds, as the JSON of a stash can hold them.
 STASH_REPLACEMENTS = {kind: value for kind, value in REPLACEMENTS.items()
-                      if kind != "date"}
+                      if kind != "date"} | {
+    # ... plus the shapes a typed value takes when it is malformed.
+    "typed date with a non-string value": {"__ossie_bsl__": "date", "v": 5},
+    "typed date that is not a date": {"__ossie_bsl__": "date", "v": "soon"},
+    "typed float that is not one": {"__ossie_bsl__": "float", "v": []},
+    "tag that is not a string": {"__ossie_bsl__": [], "v": "2024-01-01"},
+}
 
 BSL_FIXTURES = ("flights_bsl.yml", "features_bsl.yml")
 # Two documents this converter produced, so the sweep reaches every stash, and one

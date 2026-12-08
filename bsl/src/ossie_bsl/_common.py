@@ -270,7 +270,12 @@ def read_stash(obj):
             if not isinstance(data, dict):
                 raise ConversionError(
                     f"{VENDOR} nonportable_extensions data must be an object")
-            data = dict(data)
+            try:
+                data = _from_json_safe(dict(data))
+            except RecursionError as e:
+                raise ConversionError(
+                    f"{VENDOR} nonportable_extensions data is nested too deeply to "
+                    "read") from e
             data.pop("_v", None)
             what = f"{VENDOR} nonportable_extensions data"
             for key, kinds in STASH_KINDS.items():
@@ -283,24 +288,54 @@ def read_stash(obj):
     return {}
 
 
-def json_safe(value):
-    """Coerce YAML scalars a `nonportable_extensions` payload cannot hold into
-    strings, recursively.
+# `data` must be representable as JSON: the validator rejects a date, a timestamp or
+# a non-finite float under it, and YAML reads an unquoted `2022-01-01` as a date and
+# `.nan` as a float. Such a value is stored under a tag that names its type, so it
+# comes back from the stash as the value it was and is written unquoted again.
+_TYPED = "__ossie_bsl__"
+_TYPED_READERS = {
+    "datetime": datetime.datetime.fromisoformat,
+    "date": datetime.date.fromisoformat,
+    "time": datetime.time.fromisoformat,
+    "float": lambda text: float({"nan": "nan", "inf": "inf", "-inf": "-inf"}[text]),
+}
 
-    `data` must be representable as JSON: the validator rejects a date, a timestamp
-    or a non-finite float under it, and PyYAML resolves an unquoted `2022-01-01` to a
-    `datetime.date` and `.nan` to a float. Dates become ISO strings, non-finite floats
-    their YAML spelling.
-    """
-    if isinstance(value, (datetime.date, datetime.datetime, datetime.time)):
-        return value.isoformat()
+
+def json_safe(value):
+    """`value` with every scalar a `nonportable_extensions` payload cannot hold
+    replaced by a tagged form, recursively (see `_TYPED`). A mapping key that is not
+    a string becomes its text."""
+    for tag, kind in (("datetime", datetime.datetime), ("date", datetime.date),
+                      ("time", datetime.time)):
+        if isinstance(value, kind):
+            return {_TYPED: tag, "v": value.isoformat()}
     if isinstance(value, float) and not math.isfinite(value):
-        return ".nan" if math.isnan(value) else (".inf" if value > 0 else "-.inf")
+        text = "nan" if math.isnan(value) else ("inf" if value > 0 else "-inf")
+        return {_TYPED: "float", "v": text}
     if isinstance(value, (list, tuple)):
         return [json_safe(v) for v in value]
     if isinstance(value, dict):
         return {str(k): json_safe(v) for k, v in value.items()}
     return value
+
+
+def _from_json_safe(value):
+    """The inverse of `json_safe`: tagged values become dates and floats again. A
+    mapping that only looks like a tag is left alone; a tag whose value does not
+    parse is an error."""
+    if isinstance(value, list):
+        return [_from_json_safe(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    tag = value.get(_TYPED)
+    if set(value) == {_TYPED, "v"} and isinstance(tag, str) and tag in _TYPED_READERS:
+        try:
+            return _TYPED_READERS[tag](value["v"])
+        except (TypeError, ValueError, KeyError) as e:
+            raise ConversionError(
+                f"{VENDOR} nonportable_extensions data holds a malformed {tag}: "
+                f"{value['v']!r}") from e
+    return {k: _from_json_safe(v) for k, v in value.items()}
 
 
 def write_stash(obj, data):
