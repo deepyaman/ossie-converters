@@ -40,6 +40,7 @@ from sqlglot import exp
 
 from . import ibis_to_sql, sql_to_ibis
 from ._common import (
+    DIALECT_ANSI,
     DIALECT_OSSIE_SQL,
     METADATA_KEY,
     OSSIE_VERSION,
@@ -55,7 +56,7 @@ from ._common import (
     split_source,
     warn,
 )
-from .scoping import DatasetScope
+from .scoping import DatasetScope, DimensionScope, join_key_columns
 
 # `metadata.ossie.scope` on a measure written from a model-scoped metric, so import
 # puts it back at the model root.
@@ -113,10 +114,20 @@ class _Exporter:
 
     def run(self):
         self._warn_model_level()
+        # Joins first: their keys tell the dimensions and measures which names are
+        # table columns.
+        edges = self._convert_relationships()
+        self._parked = {name: self._parked_entries(name, ds)
+                        for name, ds in self.datasets.items()}
+        self.columns = join_key_columns({
+            name: {"joins": {**self._parked[name]["joins"],
+                             **(self.out[name].get("joins") or {})}}
+            for name in self.datasets})
+        # Per model, the fields as import will read them back from the BSL file.
+        self.imported = {}
         for name, ds in self.datasets.items():
             self._convert_dataset(name, ds)
         self._convert_metrics()
-        edges = self._convert_relationships()
         self._restore_parked()
         self._order(edges)
 
@@ -171,18 +182,48 @@ class _Exporter:
             warn(scope, "unique_keys dropped (Boring Semantic Layer has no unique keys)")
 
         entity = self._entity_field(name, ds)
-        dims = {}
+        plans, kept = {}, []
         for field in ds.get("fields") or []:
             fname = require_str(field, "name", f"{scope} field")
             if read_stash(field).get("column_only") and self.scopes[name].column_of(fname):
                 # A join key import declared as a field; BSL reads the column itself.
+                kept.append(field)
                 continue
-            dim = self._convert_field(name, field, is_entity=(fname == entity))
-            if dim is not None:
-                dims[fname] = dim
+            plan = self._plan_field(name, field)
+            if plan is not None:
+                plans[fname] = plan
+                kept.append(field)
+        parked = self._parked[name]["dimensions"]
+        dimensions = self._dimension_texts(plans, parked, self.columns[name])
+        dims = {}
+        for fname, plan in plans.items():
+            dims[fname] = self._convert_field(plan, dimensions, is_entity=(fname == entity))
         if dims:
             out["dimensions"] = dims
+        self.imported[name] = DatasetScope(
+            name, kept, untranslated=set(parked) - set(plans), columns=self.columns[name])
 
+    @staticmethod
+    def _dimension_texts(plans, parked, columns):
+        """The BSL text of each dimension, as a `DimensionScope` import will read.
+
+        A dimension is written as the text import stashed while that text, read the
+        way import reads it, still gives the field's SQL. A stashed text may name
+        another dimension, so one that is stale can make another stale: repeat until
+        none is.
+        """
+        texts = {name: plan["stashed"] if isinstance(plan["stashed"], str) else plan["text"]
+                 for name, plan in plans.items()}
+        others = {name: (entry.get("expr") if isinstance(entry, dict) else entry)
+                  for name, entry in parked.items() if name not in plans}
+        while True:
+            scope = DimensionScope({**others, **texts}, columns)
+            stale = [name for name, plan in plans.items()
+                     if texts[name] != plan["text"] and scope.sql(name)[0] != plan["back"]]
+            if not stale:
+                return scope
+            for name in stale:
+                texts[name] = plans[name]["text"]
     def _entity_field(self, name, ds):
         """The field a single-field primary key marks `is_entity`, or None."""
         pk = ds.get("primary_key")
@@ -199,9 +240,9 @@ class _Exporter:
         warn(scope, f"primary_key {pk} names no field that becomes a dimension; dropped")
         return None
 
-    def _convert_field(self, dataset, field, *, is_entity):
+    def _plan_field(self, dataset, field):
+        """Translate a field's expression, or return None (warned and dropped)."""
         scope = f"{dataset}.{field['name']}"
-        stash = read_stash(field)
         expression = field.get("expression")
         sql, dialect = pick_expression(expression)
         if sql is None:
@@ -211,8 +252,20 @@ class _Exporter:
         if why is not None:
             warn(scope, f"expression not translated ({why}); field dropped")
             return None
-        back = ibis_to_sql.translate(text)[0]
-        text = _stashed_text(stash, text, back)
+        # `back` is the SQL of `text` when every name in it is a table column, which
+        # is what the Ossie expression says.
+        return {"field": field, "sql": sql, "text": text,
+                "back": ibis_to_sql.translate(text)[0],
+                "stashed": read_stash(field).get("expr")}
+
+    def _convert_field(self, plan, dimensions, *, is_entity):
+        field, sql = plan["field"], plan["sql"]
+        stash = read_stash(field)
+        expression = field.get("expression")
+        text = dimensions.exprs[field["name"]]
+        # What import will make of the text, which names the model's other dimensions
+        # where the Ossie expression names columns.
+        back = dimensions.sql(field["name"])[0]
 
         entry = {"expr": text}
         if field.get("description") is not None:
@@ -261,6 +314,10 @@ class _Exporter:
         # the dataset-scoped SQL import would read it as.
         self.placed = {name: {} for name in self.datasets}
         self.sqls = {name: {} for name in self.datasets}
+        self.metric_names = {m.get("name") for ds in self.datasets.values()
+                             for m in ds.get("metrics") or [] if isinstance(m, dict)}
+        self.metric_names |= {m.get("name") for m in self.model.get("metrics") or []
+                              if isinstance(m, dict)}
         for name, ds in self.datasets.items():
             self._convert_dataset_metrics(name, ds.get("metrics") or [])
         model_metrics = self.model.get("metrics") or []
@@ -289,17 +346,23 @@ class _Exporter:
                           f"expression not translated ({why})")
                 warn(scope, f"{reason}; metric dropped")
                 continue
-            if stash.get("calculated") and isinstance(stash.get("expr"), str):
+            if (stash.get("calculated") or stash.get("derived")) and isinstance(
+                    stash.get("expr"), str):
                 replays.append((metric, text))
             else:
                 self._emit_measure(metric, owner, text, False)
         while replays:
             waiting = []
             for metric, text in replays:
-                back = self.scopes[owner].metric_to_sql(text)[0]
-                inlined = _calculated_sql(read_stash(metric)["expr"], self.sqls[owner])
-                if inlined is not None and inlined == back:
-                    self._emit_measure(metric, owner, text, True)
+                stash = read_stash(metric)
+                # A measure written over other measures goes back under `measures`.
+                section = "calculated_measures" if stash.get("calculated") else "measures"
+                # Replayed while the stashed text, read the way import reads it, still
+                # exports to this metric.
+                inlined = _calculated_sql(stash["expr"], self._usable(owner, section))
+                if inlined is not None and self.scopes[owner].metric_to_ibis(
+                        inlined, DIALECT_ANSI)[0] == text:
+                    self._emit_measure(metric, owner, text, True, section=section)
                 else:
                     waiting.append((metric, text))
             if len(waiting) == len(replays):
@@ -309,6 +372,15 @@ class _Exporter:
                     self._emit_measure(metric, owner, text, False)
                 break
             replays = waiting
+
+    def _usable(self, owner, section):
+        """The measures an entry in `section` may name, with the SQL import reads
+        each as: a calculated measure sees every measure, a measure only those
+        under `measures`."""
+        if section == "measures":
+            plain = self.out[owner].get("measures") or {}
+            return {n: sql for n, sql in self.sqls[owner].items() if n in plain}
+        return self.sqls[owner]
 
     def _place_model_metric(self, metric):
         """Decide where a model-scoped metric goes: (model, Ibis text, calculated), or
@@ -363,12 +435,14 @@ class _Exporter:
             return None
         return owner, text, calculated
 
-    def _emit_measure(self, metric, owner, text, calculated, model_scoped=False):
+    def _emit_measure(self, metric, owner, text, calculated, model_scoped=False,
+                      section=None):
         name = metric["name"]
         scope = f"metric '{name}'" if model_scoped else f"{owner}.{name}"
         stash = read_stash(metric)
         expression = metric.get("expression")
-        sql, _dialect = pick_expression(expression)
+        sql, dialect = pick_expression(expression)
+        ambiguous = False
         out = self.out[owner]
         taken = (set(out.get("dimensions") or {}) | set(out.get("measures") or {})
                  | set(out.get("calculated_measures") or {}))
@@ -377,16 +451,25 @@ class _Exporter:
             return
         if calculated and not model_scoped:
             original = stash["expr"]
-            back = _calculated_sql(original, self.sqls[owner])
+            back = _calculated_sql(original, self._usable(owner, section))
             text = original
         elif calculated:
             back = _calculated_sql(text, self.sqls[owner])
         else:
-            back = self.scopes[owner].metric_to_sql(text)[0]
+            imported = self.imported[owner]
             original = stash.get("expr")
             if (isinstance(original, str) and not stash.get("calculated")
-                    and self.scopes[owner].metric_to_sql(original)[0] == back):
-                text = original
+                    and not stash.get("derived")):
+                # The text import stashed, while it still exports to this measure.
+                read = imported.metric_to_sql(original)[0]
+                if read is not None and self.scopes[owner].metric_to_ibis(
+                        read, DIALECT_ANSI)[0] == text:
+                    text = original
+            back = imported.metric_to_sql(text)[0]
+            # A name that is also a measure of this model: BSL reads the table column,
+            # which import cannot know is there, so the expression travels with it.
+            ambiguous = any(not imported.is_column(n) for n in
+                            ibis_to_sql.referenced_names(text) & self.metric_names - {name})
         entry = {"expr": text}
         if metric.get("description") is not None:
             entry["description"] = metric["description"]
@@ -395,13 +478,19 @@ class _Exporter:
             if metric.get(key) is not None:
                 ossie[key] = copy.deepcopy(metric[key])
         self._ossie_metadata(ossie, metric, expression, sql, back)
+        if ambiguous:
+            ossie["expression"] = copy.deepcopy(expression)
         if model_scoped:
             ossie["scope"] = SCOPE_MODEL
             ossie["expression"] = copy.deepcopy(expression)
-        section = "calculated_measures" if calculated else "measures"
+        section = section or ("calculated_measures" if calculated else "measures")
         out.setdefault(section, {})[name] = _finish_entry(entry, stash, ossie)
         self.placed[owner][name] = name
-        if back is not None:
+        if ("expression" in ossie and not calculated and not model_scoped
+                and dialect in (DIALECT_OSSIE_SQL, DIALECT_ANSI)):
+            # Import reads a measure with a stored expression as that expression.
+            self.sqls[owner][name] = sql
+        elif back is not None:
             self.sqls[owner][name] = back
 
     # -- relationships -------------------------------------------------------
@@ -474,14 +563,20 @@ class _Exporter:
         return column
 
     # -- parked entries and ordering -----------------------------------------
+    _PARKED = {"extra_dimensions": "dimensions", "extra_measures": "measures",
+               "extra_calculated_measures": "calculated_measures",
+               "extra_joins": "joins"}
+
+    def _parked_entries(self, name, ds):
+        """Section -> the entries import parked in the dataset's stash."""
+        stash = read_stash(ds)
+        return {section: dict(stash.get(key) or {})
+                for key, section in self._PARKED.items()}
+
     def _restore_parked(self):
-        sections = {"extra_dimensions": "dimensions", "extra_measures": "measures",
-                    "extra_calculated_measures": "calculated_measures",
-                    "extra_joins": "joins"}
-        for name, ds in self.datasets.items():
-            stash = read_stash(ds)
-            for key, section in sections.items():
-                for entry_name, entry in (stash.get(key) or {}).items():
+        for name in self.datasets:
+            for section, entries in self._parked[name].items():
+                for entry_name, entry in entries.items():
                     target = self.out[name].setdefault(section, {})
                     if entry_name in target:
                         warn(f"{name}.{entry_name}", f"parked {section[:-1]} shadowed by "
@@ -535,14 +630,6 @@ def _has_window(sql, dialect):
 def _calculated_sql(text, sqls):
     """The dataset-scoped SQL import reads a calculated measure as, or None."""
     return DatasetScope.calculated_to_sql(text, sqls)[0]
-
-
-def _stashed_text(stash, text, back):
-    """The BSL text import read, when it still means what `text` means."""
-    original = stash.get("expr")
-    if isinstance(original, str) and ibis_to_sql.translate(original)[0] == back:
-        return original
-    return text
 
 
 def _finish_entry(entry, stash, ossie):

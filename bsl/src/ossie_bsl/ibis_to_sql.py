@@ -184,26 +184,51 @@ def parse_ibis(text):
 def translate(text, *, columns=None, measures=None, calculated=False):
     """Translate one BSL expression to SQL.
 
-    `columns` maps a column name to the sqlglot node that refers to it; the default
-    is the bare column, which is what a field expression wants. A dataset-scoped
-    metric passes a resolver that writes a declared field or `source.column` (see
-    `scoping.DatasetScope`). With `calculated`, `_.x` names a measure, not a column:
+    `columns` maps a name to the sqlglot node that refers to it; the default is the
+    bare column. A dimension passes a resolver that inlines the dimensions it names
+    and a dataset-scoped metric one that writes a declared field or `source.column`
+    (see `scoping`). With `calculated`, `_.x` names a measure, not a column:
     `measures` maps each measure name to the sqlglot tree of its SQL, which is
     inlined (an Ossie metric cannot refer to another), and an unknown name is refused.
 
     Returns `(sql, None)`, or `(None, reason)` when the expression is refused.
     """
+    tree, why = build(text, columns=columns, measures=measures, calculated=calculated)
+    return (render(tree), None) if why is None else (None, why)
+
+
+def build(text, *, columns=None, measures=None, calculated=False):
+    """`translate`, returning the sqlglot tree rather than its SQL."""
     try:
         tree = parse_ibis(text)
         builder = _Builder(columns or column, measures or {}, calculated)
         node = builder.value(tree.body)
         if not _references_table(node):
             raise Untranslatable("expression references no column")
-        return render(node), None
+        return node, None
     except Untranslatable as e:
         return None, str(e)
     except RecursionError:
         return None, "expression is too deeply nested"
+
+
+def referenced_names(text):
+    """The names a BSL expression reads off `_`: `_.x` and `_["x"]`. Empty for text
+    that does not parse."""
+    try:
+        tree = parse_ibis(text)
+    except Untranslatable:
+        return set()
+    names = set()
+    for node in ast.walk(tree):
+        base = getattr(node, "value", None)
+        if not (isinstance(base, ast.Name) and base.id == "_"):
+            continue
+        if isinstance(node, ast.Attribute):
+            names.add(node.attr)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+            names.add(node.slice.value)
+    return names
 
 
 class _Table:

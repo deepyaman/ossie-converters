@@ -23,10 +23,10 @@ measures and calculated measures become dataset-scoped metrics, and its joins be
 relationships. Expressions are Ibis deferred text, translated to SQL by `ibis_to_sql`
 and written as an `ANSI_SQL` entry in `nonportable_dialects`.
 
-A BSL measure and a BSL join key read the columns of the model's table, while an Ossie
-metric and relationship name the dataset's fields; `scoping.DatasetScope` bridges the
-two. A join key no dimension exposes becomes a column-only field, marked in the stash
-so export does not turn it into a dimension.
+In BSL a name is a table column first, then a measure, then a dimension, while an Ossie
+field reads source columns and an Ossie metric and relationship name the dataset's
+fields; `scoping` bridges the two. A join key no dimension exposes becomes a
+column-only field, marked in the stash so export does not turn it into a dimension.
 
 What Ossie has no slot for is stashed in a BORING_SEMANTIC_LAYER
 `nonportable_extensions` entry on the nearest object (see README.md), and an entry
@@ -41,6 +41,8 @@ from . import ibis_to_sql, sql_to_ibis
 from ._common import (
     BSL_MODEL_KEYS,
     DEFAULT_MODEL_NAME,
+    DIALECT_ANSI,
+    DIALECT_OSSIE_SQL,
     METADATA_KEY,
     OSSIE_VERSION,
     ConversionError,
@@ -54,7 +56,7 @@ from ._common import (
     warn,
     write_stash,
 )
-from .scoping import DatasetScope
+from .scoping import DatasetScope, DimensionScope, join_key_columns
 
 # Keys of a dimension / measure entry in dict form that BSL reads.
 DIMENSION_KEYS = frozenset({
@@ -117,9 +119,11 @@ def _convert(doc, model_name):
         raise ConversionError("the file defines no models")
 
     # Fields first: joins and measures both resolve names against them.
+    columns = join_key_columns(configs)
     datasets, stashes, entities = {}, {}, {}
     for name, cfg in configs.items():
-        datasets[name], stashes[name], entities[name] = _convert_dataset(name, cfg)
+        datasets[name], stashes[name], entities[name] = _convert_dataset(
+            name, cfg, columns[name])
 
     relationships, rel_names = [], set()
     for name, cfg in configs.items():
@@ -128,7 +132,8 @@ def _convert(doc, model_name):
 
     metrics = []
     for name, cfg in configs.items():
-        local, lifted = _convert_measures(name, cfg, datasets[name], stashes[name])
+        local, lifted = _convert_measures(name, cfg, datasets[name], stashes[name],
+                                          columns[name])
         if local:
             datasets[name]["metrics"] = local
         metrics.extend(lifted)
@@ -150,7 +155,7 @@ def _convert(doc, model_name):
 
 # -- datasets and fields -------------------------------------------------------
 
-def _convert_dataset(name, cfg):
+def _convert_dataset(name, cfg, columns):
     table = cfg["table"]
     database = cfg.get("database")
     stash = {}
@@ -173,8 +178,11 @@ def _convert_dataset(name, cfg):
             stash[key] = cfg[key]
 
     fields, entities = [], []
-    for dim_name, dim_cfg in (cfg.get("dimensions") or {}).items():
-        field, is_entity = _convert_dimension(name, str(dim_name), dim_cfg, stash)
+    dimensions = {str(k): v for k, v in (cfg.get("dimensions") or {}).items()}
+    scope = DimensionScope({dim_name: _expr(name, "dimension", dim_name, dim_cfg)
+                            for dim_name, dim_cfg in dimensions.items()}, columns)
+    for dim_name, dim_cfg in dimensions.items():
+        field, is_entity = _convert_dimension(name, dim_name, dim_cfg, stash, scope)
         if field is not None:
             fields.append(field)
             if is_entity:
@@ -250,15 +258,25 @@ def _entry(model, kind, name, cfg, known, quiet=False):
                                                  if k in known}
 
 
-def _convert_dimension(model, name, cfg, dataset_stash):
+def _convert_dimension(model, name, cfg, dataset_stash, scope):
     expr, description, extras = _entry(model, "dimension", name, cfg, DIMENSION_KEYS)
-    sql, why = ibis_to_sql.translate(expr)
+
+    def to_ibis(sql, dialect):
+        return sql_to_ibis.translate(sql, dialect, strip_table=model)[0]
+
+    sql, why = scope.sql(name)
+    stored = None
     if why is not None:
-        warn(f"{model}.{name}", f"dimension not translated ({why}); kept in the stash")
-        dataset_stash.setdefault("extra_dimensions", {})[name] = cfg
-        return None, False
+        # The Ossie expression export stored says what the text means without
+        # resolving any name.
+        stored = _stored_expression(cfg, expr, to_ibis)
+        if stored is None:
+            warn(f"{model}.{name}", f"dimension not translated ({why}); kept in the stash")
+            dataset_stash.setdefault("extra_dimensions", {})[name] = cfg
+            return None, False
     extras = extras or {}
-    field = {"name": name, "expression": expression_of(sql)}
+    field = {"name": name,
+             "expression": expression_of(sql) if stored is None else stored}
     stash = {}
     if extras.get("is_time_dimension") is True:
         field["dimension"] = {"is_time": True}
@@ -272,16 +290,44 @@ def _convert_dimension(model, name, cfg, dataset_stash):
             stash[key] = extras[key]
     if extras and set(extras) == {"expr"}:
         stash["long_form"] = True
-
-    def to_ibis(sql, dialect):
-        return sql_to_ibis.translate(sql, dialect, strip_table=model)[0]
-
     _restore_metadata(field, extras.get("metadata"), FIELD_METADATA_KEYS, stash,
                       f"{model}.{name}", expr, to_ibis)
     if to_ibis(*pick_expression(field["expression"])) != expr:
         stash["expr"] = expr
     field["_stash"] = stash
     return field, extras.get("is_entity") is True
+
+
+def _stored_expression(cfg, expr, to_ibis):
+    """The Ossie expression export stored in `metadata.ossie.expression`, while its
+    export translation is still the entry's text; otherwise None."""
+    metadata = cfg.get("metadata") if isinstance(cfg, dict) else None
+    ossie = metadata.get(METADATA_KEY) if isinstance(metadata, dict) else None
+    stored = ossie.get("expression") if isinstance(ossie, dict) else None
+    if not isinstance(stored, dict):
+        return None
+    sql, dialect = pick_expression(stored)
+    if sql is None or to_ibis(sql, dialect) != expr:
+        return None
+    return copy.deepcopy(stored)
+
+
+def _stored_measure_sql(cfg, expr, scope):
+    """For a measure whose stored Ossie expression is still current, the
+    dataset-scoped SQL a measure that names it inlines (or "" when there is none);
+    None when nothing current is stored."""
+    metadata = cfg.get("metadata") if isinstance(cfg, dict) else None
+    ossie = metadata.get(METADATA_KEY) if isinstance(metadata, dict) else None
+    model_scoped = isinstance(ossie, dict) and ossie.get("scope") == SCOPE_MODEL
+    stored = _stored_expression(
+        cfg, expr, lambda sql, dialect: scope.metric_to_ibis(
+            sql, dialect, model_scoped=model_scoped)[0])
+    if stored is None:
+        return None
+    sql, dialect = pick_expression(stored)
+    if not model_scoped and dialect in (DIALECT_OSSIE_SQL, DIALECT_ANSI):
+        return sql
+    return scope.metric_to_sql(expr)[0] or ""
 
 
 def _restore_metadata(obj, metadata, keys, stash, scope, expr, to_ibis):
@@ -346,36 +392,64 @@ def _text(value, what):
 
 # -- measures ------------------------------------------------------------------
 
-def _convert_measures(model, cfg, dataset, dataset_stash):
+def _convert_measures(model, cfg, dataset, dataset_stash, columns):
     """Convert a model's measures. Returns (dataset-scoped metrics, model-scoped
     metrics): a measure is model-scoped only when export wrote it from one."""
-    scope = DatasetScope(model, dataset.get("fields"))
+    scope = DatasetScope(model, dataset.get("fields"),
+                         untranslated=dataset_stash.get("extra_dimensions") or (),
+                         columns=columns)
     taken = {f["name"] for f in dataset.get("fields") or []}
     measures = {str(k): v for k, v in (cfg.get("measures") or {}).items()}
     calcs = {str(k): v for k, v in (cfg.get("calculated_measures") or {}).items()}
+    exprs = {name: _expr(model, "measure", name, mcfg) for name, mcfg in measures.items()}
 
-    # Measure name -> its dataset-scoped SQL, which a calculated measure inlines.
-    sqls, refused = {}, {}
-    for name, mcfg in measures.items():
-        sql, why = scope.metric_to_sql(_expr(model, "measure", name, mcfg))
-        sql, why = _claim(name, sql, why, taken)
-        if why is None:
-            sqls[name] = sql
+    # Measure name -> its dataset-scoped SQL, which a measure that names it inlines.
+    # `done` holds every measure that converted; one has no SQL to inline only when
+    # its stored Ossie expression is in a form a dataset-scoped metric cannot use.
+    sqls, done, refused, derived = {}, set(), {}, {}
+    for name in measures:
+        sql = _stored_measure_sql(measures[name], exprs[name], scope)
+        if sql is not None:
+            # Export stored what this measure means, so no name in it is resolved.
+            why = None
         else:
+            named, why = _named_measures(name, exprs, scope)
+            if why is None and named:
+                derived[name] = named
+                continue
+            if why is None:
+                sql, why = scope.metric_to_sql(exprs[name])
+        sql, why = _claim(name, sql, why, taken)
+        if why is not None:
             refused[name] = why
-    # A calculated measure may name any measure of its model, including another
-    # calculated one declared later; one that names a measure which was refused is
-    # itself refused. Translate until no more resolve.
-    pending = [n for n in calcs if n not in measures]
+            continue
+        done.add(name)
+        if sql:
+            sqls[name] = sql
+    # A measure written over other measures, and a calculated measure, may name a
+    # measure declared later; one that names a measure which was refused is itself
+    # refused. Translate until no more resolve. A calculated measure sees every
+    # measure of its model, a measure only those under `measures`.
+    pending = [*derived, *(n for n in calcs if n not in measures)]
     while pending:
         waiting = []
         for name in pending:
-            sql, why = scope.calculated_to_sql(
-                _expr(model, "calculated measure", name, calcs[name]), sqls)
+            if name in derived:
+                text = exprs[name]
+                usable = {n: sql for n, sql in sqls.items() if n in measures}
+            else:
+                text = _expr(model, "calculated measure", name, calcs[name])
+                usable = sqls
+            sql, why = scope.calculated_to_sql(text, usable)
+            if why is not None and name in derived:
+                named = ", ".join(f"`{n}`" for n in sorted(derived[name]))
+                why = (f"it names the measure {named}, and a measure that names "
+                       f"another reads measures only: {why}")
             if why is None:
                 sql, why = _claim(name, sql, why, taken)
             if why is None:
                 sqls[name] = sql
+                done.add(name)
             else:
                 refused[name] = why
                 waiting.append(name)
@@ -390,16 +464,38 @@ def _convert_measures(model, cfg, dataset, dataset_stash):
             if calculated and name in measures:
                 why = "a measure of the same name exists"
             else:
-                why = refused.get(name) if name not in sqls else None
+                why = refused.get(name) if name not in done else None
             if why is not None:
                 warn(f"{model}.{name}", f"{kind} not translated ({why}); kept in the stash")
                 key = "extra_calculated_measures" if calculated else "extra_measures"
                 dataset_stash.setdefault(key, {})[name] = mcfg
                 continue
             metric, model_scoped = _convert_measure(
-                model, name, mcfg, sqls, scope, calculated=calculated)
+                model, name, mcfg, sqls.get(name), done, scope, calculated=calculated,
+                derived=name in derived and not calculated)
             (lifted if model_scoped else local).append(metric)
     return local, lifted
+
+
+def _named_measures(name, exprs, scope):
+    """The measures that measure `name` reads: `(names, None)`, or `(None, reason)`
+    when a name cannot be told apart.
+
+    BSL reads `_.x` in a measure as a table column if there is one, then as the
+    measure `x`. The table is known to have the column when the measure or the
+    dimension called `x` reads `_.x` itself, or a join uses `x` as a key.
+    """
+    named = set()
+    for ref in sorted(ibis_to_sql.referenced_names(exprs[name])):
+        if ref == name or ref not in exprs:
+            continue
+        if ref in ibis_to_sql.referenced_names(exprs[ref]) or scope.is_column(ref):
+            continue
+        if ref in scope.trees or ref in scope.untranslated:
+            return None, (f"`{ref}` is both a dimension and a measure of this model, "
+                          "and a file does not say which one is meant")
+        named.add(ref)
+    return named, None
 
 
 def _claim(name, sql, why, taken):
@@ -416,11 +512,15 @@ def _expr(model, kind, name, cfg):
     return _entry(model, kind, name, cfg, MEASURE_KEYS, quiet=True)[0]
 
 
-def _convert_measure(model, name, cfg, sqls, scope, *, calculated):
+def _convert_measure(model, name, cfg, sql, measures, scope, *, calculated,
+                     derived=False):
+    """Build the metric for a measure. `sql` is None only for a measure whose stored
+    Ossie expression is current, which `_restore_metadata` then puts in place;
+    `measures` names the measures of the model that converted."""
     kind = "calculated measure" if calculated else "measure"
     expr, description, extras = _entry(model, kind, name, cfg, MEASURE_KEYS)
     extras = extras or {}
-    metric = {"name": name, "expression": expression_of(sqls[name])}
+    metric = {"name": name, "expression": expression_of(sql)}
     if description is not None:
         metric["description"] = _text(description, f"{kind} '{model}.{name}' description")
     stash = {}
@@ -432,7 +532,7 @@ def _convert_measure(model, name, cfg, sqls, scope, *, calculated):
 
     def model_to_ibis(sql, dialect):
         if calculated:
-            return scope.calculated_to_ibis(sql, dialect, {n: n for n in sqls})[0]
+            return scope.calculated_to_ibis(sql, dialect, {n: n for n in measures})[0]
         return scope.metric_to_ibis(sql, dialect, model_scoped=True)[0]
 
     metadata = extras.get("metadata")
@@ -452,7 +552,12 @@ def _convert_measure(model, name, cfg, sqls, scope, *, calculated):
     if not model_scoped:
         if calculated:
             stash["calculated"] = True
-        if to_ibis(*pick_expression(metric["expression"])) != expr:
+        if derived:
+            # Written over other measures, like a calculated measure, but declared
+            # under `measures`.
+            stash["derived"] = True
+        if calculated or derived or to_ibis(
+                *pick_expression(metric["expression"])) != expr:
             stash["expr"] = expr
     write_stash(metric, stash)
     if "nonportable_extensions" in metric:

@@ -121,13 +121,38 @@ def test_a_model_scoped_metric_cannot_reach_a_source_column(sql):
 
 
 @pytest.mark.parametrize(
+    ("ibis", "sql", "exported"),
+    [
+        # A computed dimension is what its name means (BSL would read a table column
+        # of that name first, which a file cannot show), and so is a renamed column.
+        ("_.net.sum()", "SUM(net)", "(_.amount - _.discount).sum()"),
+        ("_.order_id.nunique()", "COUNT(DISTINCT order_id)", "_.id.nunique()"),
+    ],
+)
+def test_a_measure_over_a_dimension_names_the_field(ibis, sql, exported):
+    scope = _scope(*FIELDS)
+    assert scope.metric_to_sql(ibis) == (sql, None)
+    assert scope.metric_to_ibis(sql, "OSSIE_SQL_2026") == (exported, None)
+
+
+def test_a_join_key_is_a_column_whatever_dimension_shares_its_name():
+    scope = DatasetScope("orders", list(FIELDS), columns={"net"})
+    assert scope.metric_to_sql("_.net.sum()") == ("SUM(source.net)", None)
+
+
+def test_a_measure_over_an_untranslated_dimension_is_refused():
+    scope = DatasetScope("orders", list(FIELDS), untranslated={"odd"})
+    sql, why = scope.metric_to_sql("_.odd.sum()")
+    assert sql is None and "names the dimension `odd`" in why
+
+
+@pytest.mark.parametrize(
     ("ibis", "sql"),
     [
         ("_.amount.sum()", "SUM(amount)"),
         # A dimension of another name over the column does not make the column a
-        # field name, and a computed dimension of the same name is not the column.
+        # field name.
         ("_.id.nunique()", "COUNT(DISTINCT source.id)"),
-        ("_.net.sum()", "SUM(source.net)"),
         ("_.discount.sum()", "SUM(source.discount)"),
         ('_["col name"].max()', 'MAX(source."col name")'),
         ("(_.amount - _.discount).sum()", "SUM(amount - source.discount)"),

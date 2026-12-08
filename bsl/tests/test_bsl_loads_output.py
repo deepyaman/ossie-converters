@@ -55,15 +55,20 @@ ibis = pytest.importorskip("ibis")
 bsl = pytest.importorskip("boring_semantic_layer")
 
 import sqlglot  # noqa: E402
-from _util import FIXTURES, TPCDS, load_fixture  # noqa: E402
+from _util import FIXTURES, TPCDS, expr_of, load_fixture  # noqa: E402
 from boring_semantic_layer import from_config  # noqa: E402
 from boring_semantic_layer.errors import DefinitionError  # noqa: E402
 from boring_semantic_layer.safe_eval import SAFE_METHOD_CALLS, safe_eval  # noqa: E402
 from sqlglot import exp  # noqa: E402
 from test_ibis_to_sql import TABLE  # noqa: E402
 
-from ossie_bsl import convert_ossie_to_bsl, ibis_to_sql, sql_to_ibis  # noqa: E402
-from ossie_bsl._common import load_yaml  # noqa: E402
+from ossie_bsl import (  # noqa: E402
+    convert_bsl_to_ossie,
+    convert_ossie_to_bsl,
+    ibis_to_sql,
+    sql_to_ibis,
+)
+from ossie_bsl._common import dump_yaml, load_yaml  # noqa: E402
 
 # -- column types --------------------------------------------------------------
 # Chosen per fixture column, never inferred from the expressions that use them.
@@ -290,6 +295,176 @@ def test_a_calculated_measure_cannot_reach_a_joined_model():
         models = from_config(config, tables=tables)
         with pytest.raises(DefinitionError):
             models["orders"].group_by().aggregate("ratio").execute()
+
+
+# -- how BSL resolves a name -----------------------------------------------------
+# Import has no schema, so what `_.name` means is decided by these rules. They are
+# BSL's (checked here against the installed release), not the converter's.
+
+def _run(model, tables, dims=(), measures=()):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        loaded = from_config({"m": {"table": "t", **model}}, tables={"t": tables})["m"]
+        frame = loaded.group_by(*dims).aggregate(*measures).execute()
+    return sorted(frame.to_dict("records"), key=repr)
+
+
+DELAYS = {"carrier": ["a", "a", "b"], "dep_delay": [30, 0, 120]}
+SALES = {"amount": [100, 50], "discount": [1, 2]}
+
+
+def test_bsl_resolves_a_dimension_name_inside_a_measure():
+    model = {"dimensions": {"is_delayed": "_.dep_delay > 15",
+                            "delay_hours": "_.dep_delay / 60"},
+             "measures": {"delayed": "_.is_delayed.sum()",
+                          "hours": "_.delay_hours.sum()"}}
+    assert _run(model, ibis.memtable(DELAYS), measures=["delayed", "hours"]) == [
+        {"delayed": 2, "hours": 2.5}]
+
+
+def test_bsl_resolves_a_dimension_name_inside_another_dimension_in_any_order():
+    model = {"dimensions": {"bucket": "_.delay_hours.floor()",
+                            "delay_hours": "_.dep_delay / 60"},
+             "measures": {"n": "_.count()"}}
+    assert _run(model, ibis.memtable(DELAYS), dims=["bucket"], measures=["n"]) == sorted(
+        [{"bucket": 0, "n": 2}, {"bucket": 2, "n": 1}], key=repr)
+
+
+def test_bsl_reads_a_table_column_before_a_dimension_of_the_same_name():
+    # In a measure: the raw column (150), not the dimension (147).
+    model = {"dimensions": {"amount": "_.amount - _.discount"},
+             "measures": {"total": "_.amount.sum()"}}
+    assert _run(model, ibis.memtable(SALES), measures=["total"]) == [{"total": 150}]
+    # In another dimension: twice the raw column, not twice (amount + 1).
+    model = {"dimensions": {"amount": "_.amount + 1", "twice": "_.amount * 2"},
+             "measures": {"n": "_.count()"}}
+    assert _run(model, ibis.memtable(SALES), dims=["twice"], measures=["n"]) == sorted(
+        [{"twice": 100, "n": 1}, {"twice": 200, "n": 1}], key=repr)
+
+
+def test_bsl_rejects_dimensions_that_name_each_other():
+    model = {"dimensions": {"p": "_.q + 1", "q": "_.p + 1"}, "measures": {"n": "_.count()"}}
+    with pytest.raises(Exception, match="non-existent column"):
+        _run(model, ibis.memtable(SALES), dims=["p"], measures=["n"])
+
+
+def test_bsl_resolves_a_measure_name_inside_a_measure():
+    # Declared in either order, and through a chain.
+    model = {"dimensions": {"d": "_.discount"},
+             "measures": {"double": "_.total * 2", "total": "_.amount.sum()",
+                          "more": "_.double + 1"}}
+    assert _run(model, ibis.memtable(SALES), measures=["double", "more"]) == [
+        {"double": 300, "more": 301}]
+
+
+def test_bsl_reads_a_table_column_before_a_measure_of_the_same_name():
+    table = ibis.memtable({**SALES, "total": [7, 8]})
+    model = {"dimensions": {"d": "_.discount"},
+             "measures": {"total": "_.amount.sum()", "other": "_.total.sum()"}}
+    assert _run(model, table, measures=["other"]) == [{"other": 15}]
+
+
+def test_bsl_cannot_mix_a_measure_name_with_an_aggregate():
+    for expr in ("_.total / _.count()", "_.total / _.discount.sum()"):
+        model = {"dimensions": {"d": "_.discount"},
+                 "measures": {"total": "_.amount.sum()", "ratio": expr}}
+        with pytest.raises(Exception, match="belong to another relation"):
+            _run(model, ibis.memtable(SALES), measures=["ratio"])
+
+
+def test_a_bsl_measure_cannot_name_a_calculated_measure():
+    model = {"dimensions": {"d": "_.discount"},
+             "measures": {"total": "_.amount.sum()", "more": "_.half + 1"},
+             "calculated_measures": {"half": "_.total / 2"}}
+    with pytest.raises(AttributeError, match="no attribute 'half'"):
+        _run(model, ibis.memtable(SALES), measures=["more"])
+
+
+def test_a_bsl_join_key_is_a_table_column_not_a_dimension():
+    config = {
+        "c": {"table": "c", "dimensions": {"key": "_.id"}, "measures": {"n": "_.count()"}},
+        "o": {"table": "o", "dimensions": {"k": "_.cid"},
+              "measures": {"s": "_.amount.sum()"},
+              "joins": {"c": {"model": "c", "type": "one", "left_on": "k",
+                              "right_on": "id"}}},
+    }
+    tables = {"o": ibis.memtable({"cid": [1, 2], "amount": [1, 2]}),
+              "c": ibis.memtable({"id": [1, 2]})}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with pytest.raises(Exception):  # noqa: B017, PT011 - BSL raises a bare ValueError
+            from_config(config, tables=tables)["o"].group_by().aggregate(
+                "s", "c.n").execute()
+        config["o"]["joins"]["c"]["left_on"] = "cid"
+        frame = from_config(config, tables=tables)["o"].group_by().aggregate(
+            "s", "c.n").execute()
+    assert frame.to_dict("records") == [{"s": 3, "c.n": 2}]
+
+
+# -- an imported model means what the BSL model computes ---------------------------
+
+def _ossie_metric_sql(dataset, sql):
+    """A dataset-scoped metric as plain SQL over the source table, by the spec's
+    rules and without the converter: an unqualified name is a declared field,
+    replaced by its expression, and `source.column` is the column."""
+    fields = {f["name"]: expr_of(f) for f in dataset.get("fields") or []}
+
+    def resolve(node):
+        if isinstance(node, exp.Column) and not isinstance(node.this, exp.Star):
+            if node.table.lower() == "source":
+                return exp.Column(this=node.this.copy())
+            return exp.Paren(this=sqlglot.parse_one(fields[node.name]))
+        return node
+
+    return sqlglot.parse_one(sql).transform(resolve).sql("duckdb")
+
+
+def _measure_values(config, table):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = from_config(config, tables={"t": table})["m"]
+        return model.group_by().aggregate(*model.measures).execute().to_dict("records")[0]
+
+
+NAME_MODELS = {
+    "a measure and a dimension over a computed dimension": (DELAYS, {
+        "dimensions": {"carrier": "_.carrier", "is_delayed": "_.dep_delay > 15",
+                       "delay_hours": "_.dep_delay / 60",
+                       "bucket": "_.delay_hours.floor()"},
+        "measures": {"delayed": "_.is_delayed.cast('int64').sum()",
+                     "hours": "_.delay_hours.sum()", "buckets": "_.bucket.nunique()",
+                     "carriers": "_.carrier.nunique()", "longest": "_.dep_delay.max()"}}),
+    "a dimension that reads its own column": (SALES, {
+        "dimensions": {"amount": "_.amount - _.discount", "twice": "_.amount * 2"},
+        "measures": {"gross": "_.amount.sum()", "doubled": "_.twice.sum()"}}),
+    "measures over measures": (SALES, {
+        "dimensions": {"d": "_.discount"},
+        "measures": {"average": "_.total / _.n", "total": "_.amount.sum()",
+                     "n": "_.count()", "padded": "_.average + 1"}}),
+}
+
+
+@pytest.mark.parametrize("label", NAME_MODELS)
+def test_an_imported_model_computes_what_the_bsl_model_computes(label):
+    rows, model = NAME_MODELS[label]
+    config = {"m": {"table": "t", **model}}
+    con = ibis.duckdb.connect()
+    table = con.create_table("t", obj=ibis.memtable(rows))
+    expected = _measure_values(config, table)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ossie = load_yaml(convert_bsl_to_ossie(dump_yaml(config), model_name="m"))
+    assert caught == []
+    dataset = ossie["datasets"][0]
+    assert {m["name"] for m in dataset["metrics"]} == set(expected)
+    for metric in dataset["metrics"]:
+        sql = _ossie_metric_sql(dataset, expr_of(metric))
+        (value,), = con.raw_sql(f"SELECT {sql} FROM t").fetchall()
+        assert value == pytest.approx(expected[metric["name"]]), (metric["name"], sql)
+
+    exported = _export(dump_yaml(ossie))
+    assert _measure_values(exported, table) == pytest.approx(expected)
 
 
 def test_name_ref_collision_sets_cover_ibis_and_bsl():

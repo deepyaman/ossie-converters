@@ -102,7 +102,7 @@ with warnings.catch_warnings(record=True) as caught:
 | `field.dimension.is_time` | `is_time_dimension` | Export uses the effective value: an unset `is_time` on a `Date`/`Time`/`DateTime`/`DateTimeTz` field counts as true, as the spec says. |
 | `field.label`, `display_name`, `datatype`, `ai_context`, `dimension`, `extended_metadata`, `nonportable_extensions`; metric `display_name`, `datatype`, `ai_context`, `extended_metadata`, `nonportable_extensions` | `metadata.ossie` on the dimension or measure | Kept under BSL's free-form `metadata`, so BSL loads them and ignores them. BSL has no display name, visibility, grouping or default aggregation of its own, so none of these is mapped to a BSL key. |
 | dataset `metrics[]` | `measures` on that model | `SUM(amount)` <-> `_.amount.sum()`. Measure names are per model and dataset-scoped metric names are per dataset, so two models can each have a measure `n`. See [Fields and columns](#fields-and-columns). |
-| — | `calculated_measures` | Imported as a dataset-scoped metric with the measures it names inlined: `_.revenue / _.n` becomes `SUM(amount) / COUNT(*)`. An Ossie metric cannot refer to another metric of its dataset. The BSL text is stashed and written back on export while it still gives the metric's SQL. |
+| — | `calculated_measures`, and a measure that names other measures | Imported as a dataset-scoped metric with the measures it names inlined: `_.revenue / _.n` becomes `SUM(amount) / COUNT(*)`. An Ossie metric cannot refer to another metric of its dataset. The BSL text is stashed and written back on export, in the section it came from, while it still gives the metric's SQL. |
 | model `metrics[]` over one dataset | `measures` on that model, `metadata.ossie.scope: model` | `SUM(orders.amount)` -> `_.amount.sum()`. The marker and the original expression let import put the metric back at the model root. |
 | model `metrics[]` that only evaluate `AGG(dataset.metric)` | `calculated_measures` on that model, `metadata.ossie.scope: model` | `AGG(orders.revenue) / AGG(orders.n)` -> `_.revenue / _.n`. Only in the portable `sql`: no other dialect defines `AGG`. |
 | `relationship` (`from` -> `to`) | `joins.<to>` on the `from` model | `from_columns`/`to_columns` <-> `left_on`/`right_on`. The join is named after the target model unless the stash says otherwise. |
@@ -111,26 +111,52 @@ with warnings.catch_warnings(record=True) as caught:
 
 ### Fields and columns
 
-The two formats disagree about what a name means outside a dimension:
+The two formats disagree about what a name means:
 
-- A BSL measure and a BSL join key read the **columns of the model's table**. BSL
-  does not resolve a dimension name there (checked against BSL 0.3.19).
-- An Ossie metric, key and relationship name the dataset's declared **fields**. A
-  dataset-scoped metric reaches a column that is not a field as `source.column`.
+- In a BSL dimension or measure, `_.name` is a **column of the model's table** when the
+  table has one. Otherwise, in a measure, it is another **measure** of the model, and
+  otherwise a **dimension**. A join key is always a table column. (BSL 0.3.19;
+  `tests/test_bsl_loads_output.py` pins each of these against BSL itself.)
+- An Ossie field expression reads source columns only. An Ossie metric, key and
+  relationship name the dataset's declared **fields**, and a dataset-scoped metric
+  reaches a column that is not a field as `source.column`.
 
-So on **import**, a column in a measure is written as the unqualified field name when
-the model has a dimension of that name that is exactly that column, where both readings
-agree, and as `source.column` otherwise: with dimensions `amount: _.amount` and
-`net: _.amount - _.discount`, `_.amount.sum()` is `SUM(amount)` and `_.discount.sum()`
-is `SUM(source.discount)`. A join key becomes the field that passes the column through
-(the one of the same name, else the first declared). When no dimension does, the column
-is declared as a field of its own, marked `column_only` in the stash so that export
-does not write it back as a dimension.
+A BSL file has no schema, so **import** cannot ask whether the table has a column. It
+knows a name is a column in three cases: no dimension or measure of the model has that
+name; a join uses it as a key; or the dimension (or measure) of that name reads the
+name itself, which can only be the column, since nothing can refer to itself. Any other
+name that is a dimension is read as that dimension, and in a measure any other name
+that is a measure under `measures` is read as that measure. With dimensions
+`amount: _.amount`, `net: _.amount - _.discount`, `is_big: _.net > 100`:
+
+| BSL | Ossie | Why |
+|---|---|---|
+| measure `_.amount.sum()` | `SUM(amount)` | the field `amount` is exactly the column |
+| measure `_.discount.sum()` | `SUM(source.discount)` | a column that is not a field |
+| measure `_.net.sum()` | `SUM(net)` | a computed dimension: the metric names the field |
+| dimension `is_big` | `amount - discount > 100` | a field cannot refer to another field, so the dimension is spelled out |
+| measure `average: _.revenue / _.n` | `SUM(source.price) / COUNT(*)` | measures are inlined, as for a calculated measure |
+
+The one case a file cannot show is a table column hidden behind a computed dimension
+(or a measure) of the same name: see [Notes](#notes-and-limitations). An entry that
+names something import could not translate, dimensions that name each other, a measure
+that mixes a measure with a column or an aggregate (BSL cannot evaluate one), and a
+name that is both a dimension and a measure are kept in the stash with a warning.
+
+A join key becomes the field that passes the column through (the one of the same name,
+else the first declared). When no dimension does, the column is declared as a field of
+its own, marked `column_only` in the stash so that export does not write it back as a
+dimension.
 
 On **export**, each field a metric names is replaced by that field's expression, so
 `SUM(net)` becomes `(_.amount - _.discount).sum()`, and `source.column` becomes the
-column. A relationship's field must be a plain column, because `left_on`/`right_on`
-name one; a relationship on a computed field is dropped with a warning.
+column. BSL then reads every name in the result as a table column, which is what the
+Ossie expression says. Where import would read the same text differently (the column
+it names is hidden behind a dimension or measure of that name), the Ossie expression
+travels in `metadata.ossie.expression`, and import takes a stored expression that still
+matches the BSL text as it is, without resolving any name. A relationship's field must
+be a plain column, because `left_on`/`right_on` name one; a relationship on a computed
+field is dropped with a warning.
 
 ## Expressions
 
@@ -230,7 +256,7 @@ it belongs to:
 | model (document root) | `profile` (a file-level profile) |
 | dataset | `profile`, `filter`, `database`/`table` (when the source cannot be split back), `extra_dimensions`, `extra_measures`, `extra_calculated_measures`, `extra_joins` (entries that did not translate, verbatim) |
 | field | `is_entity`, `is_event_timestamp`, `is_time_dimension: false`, `smallest_time_grain`, `derived_dimensions`, `metadata` (keys other than `ossie`), `expr` (when not written in the canonical form), `long_form` (written as a mapping with only `expr`), `column_only` (a join key that is not a dimension) |
-| metric | `calculated` (it was a calculated measure), and `expr`, `long_form`, `metadata` as for a field |
+| metric | `calculated` (it was a calculated measure), `derived` (it was a measure written over other measures), and `expr`, `long_form`, `metadata` as for a field |
 | relationship | `alias`, `type: null` (the join had no `type`), `how` |
 
 `data` also carries `_v`, the stash layout version. Values must be JSON, so a date or a
@@ -265,6 +291,16 @@ invalid) when an input breaks one of these:
 
 ## Notes and limitations
 
+- **A column hidden behind a dimension or measure of the same name.** BSL reads
+  `_.name` as a table column before anything else, and a file does not list the
+  table's columns. With `net: _.gross - _.tax` and a measure `_.net.sum()`, import
+  reads the dimension (`SUM(net)`), which is what BSL computes unless the table also
+  has a column `net`, in which case BSL sums that column and the imported metric means
+  something else. Import knows the column is there only when the dimension reads its
+  own name (`net: _.net - _.tax`) or a join uses it as a key. The same holds for a
+  measure whose name another measure uses, and for a dimension named inside another
+  dimension. Renaming the dimension, or writing the measure over the dimension's own
+  expression, removes the ambiguity.
 - **Cross-dataset metrics are dropped on export.** A metric such as
   `SUM(orders.amount) / COUNT(DISTINCT customers.id)`, or
   `AGG(orders.revenue) / AGG(customers.n)`, would need a calculated measure on `orders`
@@ -282,7 +318,7 @@ invalid) when an input breaks one of these:
   metrics or fields) is dropped with a warning.
 - **A measure named like a dimension is parked.** A dataset's fields and metrics share
   one namespace in Ossie, so import keeps such a measure in the stash with a warning,
-  along with any calculated measure that names it. A model whose dimension is named
+  along with any measure or calculated measure that names it. A model whose dimension is named
   `source` hides the `source.column` form, so a measure there that reads a column no
   dimension passes through is parked too.
 - **Calculated measures are inlined.** After an import, a calculated measure is an

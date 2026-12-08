@@ -17,19 +17,31 @@
 
 """Name resolution between an Ossie dataset and a Boring Semantic Layer model.
 
-The two formats disagree about what a name in a measure means. A BSL measure and a
-BSL join key read the columns of the model's table; BSL does not resolve a dimension
-name there. An Ossie metric and an Ossie key or relationship name the dataset's
-declared *fields*; a column of the `source` that is not a field is written
-`source.column`, and only in a dataset-scoped metric (core-spec, Name Resolution).
+The two formats disagree about what a name means. In a BSL dimension or measure,
+`_.name` is a column of the model's table when the table has one, otherwise (in a
+measure) another measure of the model, otherwise a dimension. A BSL join key is always
+a table column. In Ossie, a field expression reads source columns only; a metric, key
+or relationship names the dataset's declared *fields*, and a column of the `source`
+that is not a field is written `source.column`, only in a dataset-scoped metric
+(core-spec, Name Resolution).
 
-`DatasetScope` holds one dataset's fields and translates across that difference:
+A BSL file carries no schema, so import cannot ask whether the table has a column.
+It knows a name is a column when no dimension or measure has that name, when a join
+uses it as a key, or when the dimension (or measure) of that name reads the name
+itself: nothing can refer to itself, so that reference can only be the column. A name that is only a dimension
+which does not read itself is taken to be that dimension. That is BSL's reading
+unless the table also has a column of the same name, which a file cannot show.
+
+`DimensionScope` translates a model's dimensions under that rule, inlining the
+dimensions a dimension names (a field cannot refer to another field).
+`DatasetScope` holds one dataset's fields and translates metrics across the
+difference:
 
 - export replaces each field reference with the field's own expression, and
   `source.column` with the column, before the expression is translated to Ibis;
-- import writes a column as the unqualified field name when the dataset has a field of
-  that name which is exactly that column (so both readings agree), and as
-  `source.column` otherwise.
+- import writes a name that is a computed dimension as the unqualified field name,
+  a column as the unqualified field name when a field of that name is exactly that
+  column (so both readings agree), and as `source.column` otherwise.
 """
 
 from sqlglot import exp
@@ -38,11 +50,86 @@ from . import ibis_to_sql, sql_to_ibis
 from ._common import DIALECT_ANSI, SOURCE_QUALIFIER, pick_expression
 
 
-class DatasetScope:
-    """The declared fields of one Ossie dataset, parsed for name resolution."""
+def join_key_columns(configs):
+    """Model name -> the names its joins prove to be columns of its table: a BSL join
+    key is always a table column, never a dimension."""
+    columns = {name: set() for name in configs}
+    for name, cfg in configs.items():
+        joins = cfg.get("joins")
+        for join in (joins.values() if isinstance(joins, dict) else ()):
+            if not isinstance(join, dict):
+                continue
+            if isinstance(join.get("left_on"), str):
+                columns[name].add(join["left_on"])
+            target = join.get("model")
+            if isinstance(target, str) and target in columns and isinstance(
+                    join.get("right_on"), str):
+                columns[target].add(join["right_on"])
+    return columns
 
-    def __init__(self, name, fields):
+
+class DimensionScope:
+    """The dimensions of one BSL model, translated with BSL's name resolution.
+
+    `dimensions` maps each dimension name to its expression text; `columns` holds
+    the names known to be table columns because a join uses them as a key.
+    """
+
+    def __init__(self, dimensions, columns=()):
+        self.exprs = dimensions
+        self.columns = frozenset(columns)
+        self._built = {}
+        self._active = []
+
+    def reads_itself(self, name):
+        """True when dimension `name` reads `_.name`, which can only be the column."""
+        return name in ibis_to_sql.referenced_names(self.exprs.get(name))
+
+    def sql(self, name):
+        """The SQL of dimension `name` over table columns: `(sql, None)` or
+        `(None, reason)`."""
+        tree, why = self._build(name)
+        return (ibis_to_sql.render(tree), None) if why is None else (None, why)
+
+    def _build(self, name):
+        if name not in self._built:
+            self._active.append(name)
+            try:
+                self._built[name] = ibis_to_sql.build(
+                    self.exprs[name], columns=lambda ref: self._reference(name, ref))
+            finally:
+                self._active.pop()
+        return self._built[name]
+
+    def _reference(self, owner, ref):
+        if (ref == owner or ref not in self.exprs or ref in self.columns
+                or self.reads_itself(ref)):
+            return ibis_to_sql.column(ref)
+        if ref in self._active:
+            raise ibis_to_sql.Untranslatable(
+                f"dimensions `{ref}` and `{owner}` name each other, which Boring "
+                "Semantic Layer can only load when one of them is also a table column")
+        tree, why = self._build(ref)
+        if why is not None:
+            raise ibis_to_sql.Untranslatable(
+                f"it names the dimension `{ref}`, which was not translated")
+        # Unparenthesised: the builder brackets an operand by its precedence.
+        return tree.copy()
+
+
+class DatasetScope:
+    """The declared fields of one Ossie dataset, parsed for name resolution.
+
+    The other two arguments describe the BSL model, for translating its measures:
+    `untranslated` names the dimensions that are not fields because their expression
+    has no Ossie form (a measure that names one cannot be translated), and `columns`
+    the names known to be table columns because a join uses them as a key.
+    """
+
+    def __init__(self, name, fields, untranslated=(), columns=()):
         self.name = name
+        self.untranslated = frozenset(untranslated)
+        self.columns = frozenset(columns)
         # Field name -> the parsed expression, or None when no dialect is readable.
         self.trees = {}
         self._folded = {}
@@ -93,6 +180,15 @@ class DatasetScope:
     def passes_through(self, name):
         """True when field `name` is exactly the column `name`."""
         return self.column_of(name) == name
+
+    def is_column(self, name):
+        """True when the BSL model's table is known to have a column `name`: a join
+        uses it as a key, or the dimension `name` reads it (a dimension cannot refer
+        to itself)."""
+        tree = self.trees.get(name)
+        return name in self.columns or tree is not None and any(
+            column.name == name and column.table in ("", self.name)
+            and not column.args.get("db") for column in tree.find_all(exp.Column))
 
     def field_for(self, column):
         """The field that exposes `column` unchanged: the one of the same name, else
@@ -170,7 +266,18 @@ class DatasetScope:
 
     # -- Ibis measure -> Ossie metric ----------------------------------------
     def column(self, name):
-        """The reference a dataset-scoped metric makes to the source column `name`."""
+        """The reference a dataset-scoped metric makes for `_.name` in a measure.
+
+        BSL reads a table column of that name if there is one, else the dimension. A
+        dimension that does not read its own name is taken to be what is meant (see
+        the module docstring); anything else is the column.
+        """
+        known = self.is_column(name)
+        if name in self.untranslated and not known:
+            raise ibis_to_sql.Untranslatable(
+                f"it names the dimension `{name}`, which was not translated")
+        if name in self.trees and not known:
+            return ibis_to_sql.column(name)
         if self.passes_through(name):
             return ibis_to_sql.column(name)
         if self.source_shadowed:

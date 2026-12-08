@@ -222,6 +222,262 @@ def test_a_calculated_measure_over_a_parked_measure_is_parked_too():
     assert len(caught) == 3
 
 
+# -- what a name means -----------------------------------------------------------
+# BSL reads `_.name` as a table column when there is one, then (in a measure) as a
+# measure, then as a dimension; test_bsl_loads_output.py pins that against BSL itself.
+
+def _round_trips(text):
+    from ossie_bsl import convert_ossie_to_bsl
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        back = convert_ossie_to_bsl(convert_bsl_to_ossie(text, model_name="m"))
+    return parse(back) == parse(text)
+
+
+DELAYS = """
+flights:
+  table: flights
+  dimensions:
+    carrier: _.carrier
+    is_delayed: _.dep_delay > 15
+    delay_hours: _.dep_delay / 60
+    delay_bucket: _.delay_hours.floor() + 1
+  measures:
+    delayed_flights: _.is_delayed.sum()
+    total_delay_hours: _.delay_hours.sum()
+    carriers: _.carrier.nunique()
+    longest: _.dep_delay.max()
+"""
+
+
+def test_a_measure_over_a_computed_dimension_names_the_field():
+    model, caught = _import(DELAYS)
+    assert caught == []
+    metrics = by_name(model["datasets"][0]["metrics"])
+    assert expr_of(metrics["delayed_flights"]) == "SUM(is_delayed)"
+    assert expr_of(metrics["total_delay_hours"]) == "SUM(delay_hours)"
+    # A pass-through dimension is the column; a name with no dimension is a column.
+    assert expr_of(metrics["carriers"]) == "COUNT(DISTINCT carrier)"
+    assert expr_of(metrics["longest"]) == "MAX(source.dep_delay)"
+    assert _round_trips(DELAYS)
+
+
+def test_a_dimension_over_a_computed_dimension_inlines_it():
+    model, _ = _import(DELAYS)
+    fields = by_name(model["datasets"][0]["fields"])
+    # A field expression reads source columns only, so the dimension is spelled out.
+    assert expr_of(fields["delay_bucket"]) == "FLOOR(dep_delay / 60) + 1"
+    assert stash_of(fields["delay_bucket"]) == {"expr": "_.delay_hours.floor() + 1"}
+
+
+def test_dimensions_resolve_in_any_order_and_through_a_chain():
+    text = """
+t:
+  table: t
+  dimensions:
+    c: _.b - 1
+    b: _.a * 2
+    a: _.x + _.y
+"""
+    model, caught = _import(text)
+    assert caught == []
+    assert expr_of(by_name(model["datasets"][0]["fields"])["c"]) == "(x + y) * 2 - 1"
+    assert _round_trips(text)
+
+
+def test_a_dimension_that_reads_its_own_name_proves_the_column():
+    text = """
+orders:
+  table: orders
+  dimensions:
+    amount: _.amount - _.discount
+    twice: _.amount * 2
+  measures:
+    gross: _.amount.sum()
+"""
+    model, caught = _import(text, allow=[SHADOWED])
+    assert caught == []
+    ds = model["datasets"][0]
+    # `_.amount` inside `amount` can only be the column, so the table has one, and
+    # BSL reads a column before a dimension everywhere else in the model.
+    assert expr_of(by_name(ds["fields"])["twice"]) == "amount * 2"
+    assert expr_of(by_name(ds["metrics"])["gross"]) == "SUM(source.amount)"
+    assert _round_trips(text)
+
+
+def test_a_join_key_proves_the_column():
+    text = """
+dim:
+  table: d
+  dimensions:
+    code: _.other.upper()
+    label: _.code.lower()
+  measures:
+    n: _.code.nunique()
+fact:
+  table: f
+  joins:
+    dim: {model: dim, type: one, left_on: code, right_on: code}
+"""
+    model, _ = _import(text, allow=[SHADOWED])
+    dim = by_name(model["datasets"])["dim"]
+    # A join key is always a table column, so `d` has a column `code`.
+    assert expr_of(by_name(dim["fields"])["label"]) == "LOWER(code)"
+    assert expr_of(by_name(dim["metrics"])["n"]) == "COUNT(DISTINCT source.code)"
+    assert _round_trips(text)
+
+
+def test_dimensions_that_name_each_other_are_parked():
+    model, caught = _import(
+        "t:\n  table: t\n  dimensions:\n    p: _.q + 1\n    q: _.p + 1\n    r: _.x\n")
+    assert sorted(m.split("]")[0] for m in caught) == ["[t.p", "[t.q"]
+    assert any("name each other" in m for m in caught)
+    ds = model["datasets"][0]
+    assert [f["name"] for f in ds["fields"]] == ["r"]
+    assert stash_of(ds)["extra_dimensions"] == {"p": "_.q + 1", "q": "_.p + 1"}
+
+
+def test_an_entry_over_an_untranslated_dimension_is_parked_too():
+    text = """
+t:
+  table: t
+  dimensions:
+    odd: _.s.re_search('x')
+    odder: _.odd.ifelse(1, 0)
+  measures:
+    n_odd: _.odd.sum()
+"""
+    model, caught = _import(text)
+    reasons = {m.split("]")[0][1:]: m for m in caught}
+    assert set(reasons) == {"t.odd", "t.odder", "t.n_odd"}
+    for name in ("t.odder", "t.n_odd"):
+        assert "it names the dimension `odd`, which was not translated" in reasons[name]
+    stash = stash_of(model["datasets"][0])
+    assert set(stash["extra_dimensions"]) == {"odd", "odder"}
+    assert stash["extra_measures"] == {"n_odd": "_.odd.sum()"}
+    assert _round_trips(text)
+
+
+MEASURES_OVER_MEASURES = """
+orders:
+  table: orders
+  dimensions:
+    status: _.status
+  measures:
+    average: _.revenue / _.n
+    revenue: _.amount.sum()
+    n: _.count()
+    padded: _.average + 1
+"""
+
+
+def test_a_measure_over_other_measures_inlines_them():
+    model, caught = _import(MEASURES_OVER_MEASURES)
+    assert caught == []
+    metrics = by_name(model["datasets"][0]["metrics"])
+    assert expr_of(metrics["average"]) == "SUM(source.amount) / COUNT(*)"
+    assert expr_of(metrics["padded"]) == "SUM(source.amount) / COUNT(*) + 1"
+    assert stash_of(metrics["average"]) == {"derived": True, "expr": "_.revenue / _.n"}
+    # It goes back under `measures`, where it was, not under `calculated_measures`.
+    assert _round_trips(MEASURES_OVER_MEASURES)
+
+
+@pytest.mark.parametrize(
+    ("expr", "reason"),
+    [
+        # BSL fails on each of these at query time.
+        ("_.revenue / _.count()", "_.count() inside"),
+        ("_.revenue / _.amount.sum()", "`amount` is not a measure"),
+        ("_.revenue.sum()", ".sum() inside"),
+        ("_.revenue * _.status", "`status` is not a measure"),
+    ],
+)
+def test_a_measure_that_mixes_a_measure_with_anything_else_is_parked(expr, reason):
+    text = MEASURES_OVER_MEASURES.replace("_.average + 1", expr)
+    model, caught = _import(text)
+    assert len(caught) == 1
+    assert "it names the measure `revenue`" in caught[0] and reason in caught[0]
+    assert stash_of(model["datasets"][0])["extra_measures"] == {"padded": expr}
+
+
+def test_a_measure_cannot_name_a_calculated_measure():
+    text = """
+t:
+  table: t
+  measures:
+    total: _.amount.sum()
+    more: _.half + 1
+  calculated_measures:
+    half: _.total / 2
+"""
+    model, _ = _import(text)
+    # BSL looks for a column `half`, and so does the metric.
+    assert expr_of(by_name(model["datasets"][0]["metrics"])["more"]) == "source.half + 1"
+
+
+def test_a_measure_that_reads_its_own_name_proves_the_column():
+    text = """
+t:
+  table: t
+  measures:
+    amount: _.amount.sum()
+    twice: _.amount.max() * 2
+"""
+    model, caught = _import(text)
+    assert caught == []
+    assert expr_of(by_name(model["datasets"][0]["metrics"])["twice"]) == (
+        "MAX(source.amount) * 2")
+
+
+def test_a_name_that_is_both_a_dimension_and_a_measure_is_not_guessed():
+    text = """
+t:
+  table: t
+  dimensions:
+    net: _.amount - _.discount
+  measures:
+    net: _.amount.sum()
+    twice: _.net * 2
+"""
+    model, caught = _import(text)
+    assert any("[t.twice]" in m and "both a dimension and a measure" in m for m in caught)
+    assert set(stash_of(model["datasets"][0])["extra_measures"]) == {"net", "twice"}
+
+
+def test_a_stored_expression_says_what_a_name_means():
+    """Export stores the Ossie expression whenever import would read the BSL text
+    differently, and import then resolves no name at all."""
+    from ossie_bsl import convert_ossie_to_bsl
+    ossie = """
+version: 0.3.0.dev0
+name: m
+datasets:
+- name: t
+  source: t
+  fields:
+  - {name: a, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: b + 1}]}}
+  - {name: b, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: a + 1}]}}
+  - {name: c, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: c2 * 2}]}}
+  metrics:
+  - {name: n, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: COUNT(*)}]}}
+  - {name: raw_c, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: SUM(source.c)}]}}
+  - {name: spread, expression: {nonportable_dialects: [{dialect: ANSI_SQL, expression: STDDEV(source.n)}]}}
+"""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        bsl = convert_ossie_to_bsl(ossie)
+    assert caught == []
+    out = parse(bsl)["t"]
+    # The columns `a`, `b`, `c` and `n` are hidden behind a dimension or a measure
+    # of the same name, which BSL resolves and a file cannot show.
+    assert out["dimensions"]["a"]["expr"] == "_.b + 1"
+    assert out["measures"]["raw_c"]["expr"] == "_.c.sum()"
+    assert out["measures"]["spread"]["expr"] == "_.n.std()"
+    model, caught = _import(bsl, allow=[SHADOWED])
+    assert caught == []
+    assert model == parse(ossie)
+
+
 def test_a_many_join_is_a_one_to_many_relationship():
     model, _ = _import(load_fixture("features_bsl.yml"))
     rels = by_name(model["relationships"])
