@@ -50,13 +50,14 @@ def test_flights_imports_without_warnings():
     assert caught == []
 
 
-def test_features_warns_exactly_for_what_it_parks():
+def test_features_warns_exactly_for_what_it_parks_or_cannot_carry():
     _, caught = _import(load_fixture("features_bsl.yml"), "features")
     assert sorted(m.split("]")[0] + "]" for m in caught) == [
         "[customers.address_city]",
         "[orders.joins.calendar]",
         "[orders.joins.shipments]",
         "[orders.revenue_share]",
+        "[orders]",  # its model-level filter
     ]
 
 
@@ -220,6 +221,27 @@ def test_a_calculated_measure_over_a_parked_measure_is_parked_too():
     assert set(stash_of(model["datasets"][0])) == {"extra_measures",
                                                    "extra_calculated_measures"}
     assert len(caught) == 3
+
+
+def test_a_model_filter_is_kept_for_bsl_and_warned_about():
+    """BSL computes every measure of the model over the filtered rows; Ossie has no
+    dataset-level filter, so the imported metrics read every row."""
+    text = """
+orders:
+  table: orders
+  filter: _.status == 'active'
+  dimensions: {status: _.status}
+  measures: {revenue: _.amount.sum(), n: _.count()}
+"""
+    model, caught = _import(text)
+    assert caught == [
+        "[orders] filter `_.status == 'active'` has no Ossie form; kept in the stash for "
+        "Boring Semantic Layer only, so in Ossie the dataset's rows and metrics are "
+        "not restricted by it"]
+    ds = model["datasets"][0]
+    assert stash_of(ds) == {"filter": "_.status == 'active'"}
+    assert expr_of(by_name(ds["metrics"])["n"]) == "COUNT(*)"
+    assert _round_trips(text)
 
 
 # -- what a name means -----------------------------------------------------------

@@ -301,6 +301,14 @@ invalid) when an input breaks one of these:
   measure whose name another measure uses, and for a dimension named inside another
   dimension. Renaming the dimension, or writing the measure over the dimension's own
   expression, removes the ambiguity.
+- **A model `filter` does not reach Ossie.** BSL applies a model's `filter` to its
+  table before computing anything, so every measure of the model is over the filtered
+  rows. Ossie has no dataset-level filter. Import keeps the filter in the stash, so
+  export writes it back, and warns that in Ossie the dataset's rows and metrics are not
+  restricted by it: any other consumer of the imported model computes over all rows.
+  The Lightdash importer treats `sql_filter` the same way (kept in its extension and
+  reported), and the Omni and Snowflake importers keep view and table filters in theirs;
+  no importer in this repository folds a row filter into the metric expressions.
 - **Cross-dataset metrics are dropped on export.** A metric such as
   `SUM(orders.amount) / COUNT(DISTINCT customers.id)`, or
   `AGG(orders.revenue) / AGG(customers.n)`, would need a calculated measure on `orders`

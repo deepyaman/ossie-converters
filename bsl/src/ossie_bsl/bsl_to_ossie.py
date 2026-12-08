@@ -176,6 +176,13 @@ def _convert_dataset(name, cfg, columns):
     for key in ("profile", "filter"):
         if key in cfg:
             stash[key] = cfg[key]
+    if cfg.get("filter") is not None:
+        # BSL applies it to the table before any measure is computed. Ossie has no
+        # dataset-level filter, and no importer in this repository folds one into
+        # the metrics, so say that the dataset is unrestricted.
+        warn(name, f"filter `{cfg['filter']}` has no Ossie form; kept in the stash for "
+             "Boring Semantic Layer only, so in Ossie the dataset's rows and metrics "
+             "are not restricted by it")
 
     fields, entities = [], []
     dimensions = {str(k): v for k, v in (cfg.get("dimensions") or {}).items()}

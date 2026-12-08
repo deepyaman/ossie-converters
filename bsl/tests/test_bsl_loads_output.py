@@ -401,6 +401,14 @@ def test_a_bsl_join_key_is_a_table_column_not_a_dimension():
     assert frame.to_dict("records") == [{"s": 3, "c.n": 2}]
 
 
+def test_a_bsl_model_filter_restricts_every_measure():
+    # Why import warns about a `filter`: nothing in the imported metrics carries it.
+    model = {"filter": "_.amount > 60", "dimensions": {"d": "_.discount"},
+             "measures": {"total": "_.amount.sum()", "n": "_.count()"}}
+    assert _run(model, ibis.memtable(SALES), measures=["total", "n"]) == [
+        {"total": 100, "n": 1}]
+
+
 # -- an imported model means what the BSL model computes ---------------------------
 
 def _ossie_metric_sql(dataset, sql):
