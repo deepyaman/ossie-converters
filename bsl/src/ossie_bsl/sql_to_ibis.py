@@ -298,9 +298,17 @@ def _is_literal(node):
     return isinstance(node, (exp.Literal, exp.Boolean, exp.Null))
 
 
+def _counts_rows(node):
+    """True for `COUNT(1)` and the like: a non-null constant is counted once per row,
+    which is `COUNT(*)`."""
+    return (isinstance(node, exp.Count) and not node.expressions
+            and _is_literal(node.this) and not isinstance(node.this, exp.Null))
+
+
 def _references_table(node):
-    """True if `node` reads the table: a column reference or `COUNT(*)`."""
-    return node.find(exp.Column, exp.Star) is not None
+    """True if `node` reads the table: a column reference, `COUNT(*)` or `COUNT(1)`."""
+    return node.find(exp.Column, exp.Star) is not None or any(
+        _counts_rows(count) for count in node.find_all(exp.Count))
 
 
 class _Translator:
@@ -374,6 +382,17 @@ class _Translator:
 
     # -- operators -----------------------------------------------------------
     def binary(self, left, right, op):
+        if op in ("/", "%") and not _references_table(left) and not _references_table(right):
+            # Python evaluates a constant sub-expression when BSL reads the text.
+            if op == "%":
+                raise Untranslatable(
+                    "constant % is computed by Python, whose result takes the sign of "
+                    "the divisor where SQL's takes the dividend's")
+            if isinstance(right, exp.Literal) and not right.is_string and float(
+                    right.this) == 0:
+                raise Untranslatable(
+                    "division by a constant zero (Python would raise when Boring "
+                    "Semantic Layer reads the expression)")
         prec = _BINARY_PREC[op]
         lhs, _ = self.operand(left, prec)
         rhs, _ = self.operand(right, prec + 1)
@@ -452,12 +471,14 @@ class _Translator:
             raise Untranslatable("simple CASE (CASE x WHEN ...) has no Ibis translation")
         ifs = node.args.get("ifs") or []
         default = node.args.get("default")
-        if len(ifs) != 1 or default is None:
+        if len(ifs) != 1:
             raise Untranslatable(
-                "only CASE WHEN c THEN a ELSE b END (one branch, with ELSE) is translatable")
+                "only CASE WHEN c THEN a [ELSE b] END (one branch) is translatable")
         branch = ifs[0]
+        # A CASE with no ELSE yields NULL where the condition does not hold.
+        otherwise = "None" if default is None else self.visit(default)[0]
         return self.method(branch.this, "ifelse",
-                           self.args([branch.args["true"], default]))
+                           f"{self.visit(branch.args['true'])[0]}, {otherwise}")
 
     # -- aggregates ----------------------------------------------------------
     def aggregate_arg(self, node):
@@ -489,8 +510,10 @@ class _Translator:
         if self.in_aggregate:
             raise Untranslatable("aggregate nested inside another aggregate")
         arg = node.this
-        if isinstance(arg, exp.Star) or (isinstance(arg, exp.Column)
-                                         and isinstance(arg.this, exp.Star)):
+        if node.expressions:
+            raise Untranslatable("COUNT with extra arguments")
+        if _counts_rows(node) or isinstance(arg, exp.Star) or (
+                isinstance(arg, exp.Column) and isinstance(arg.this, exp.Star)):
             return "_.count()", _P_ATOM
         if isinstance(arg, exp.Distinct):
             if len(arg.expressions) != 1:
@@ -593,6 +616,10 @@ class _Translator:
     def visit_Cast(self, node):
         if isinstance(node, exp.TryCast):
             raise Untranslatable("TRY_CAST has no Ibis translation")
+        if isinstance(node.this, exp.Literal):
+            raise Untranslatable(
+                f"typed literal {node.sql()} has no Ibis deferred form (a Boring "
+                "Semantic Layer expression cannot call ibis.date or ibis.timestamp)")
         to = node.to
         kind = to.this
         if kind not in CAST_TYPES:

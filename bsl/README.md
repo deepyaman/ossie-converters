@@ -172,7 +172,7 @@ directions:
 | `x IS NULL`, `x IS NOT NULL` | `.isnull()`, `.notnull()` (and `== None` / `!= None` on import) |
 | `x IN (1, 2)`, `x NOT IN (...)` | `.isin([1, 2])`, `.notin([...])` |
 | `x BETWEEN a AND b`, `x LIKE 'p%'` | `.between(a, b)`, `.like('p%')` |
-| `CASE WHEN c THEN a ELSE b END` | `c.ifelse(a, b)` |
+| `CASE WHEN c THEN a ELSE b END`, `CASE WHEN c THEN a END` | `c.ifelse(a, b)`, `c.ifelse(a, None)` |
 | `COALESCE`, `NULLIF`, `ABS`, `ROUND(x, n)`, `FLOOR`, `CEIL` | `.coalesce()`, `.nullif()`, `.abs()`, `.round(n)`, `.floor()`, `.ceil()` |
 | `LOWER`, `UPPER`, `LENGTH`, `TRIM`, `SUBSTRING` | `.lower()`, `.upper()`, `.length()`, `.strip()`, `.substr()` |
 | `STARTSWITH`, `ENDSWITH`, `CONTAINS` | `.startswith()`, `.endswith()`, `.contains()` |
@@ -180,7 +180,7 @@ directions:
 | `EXTRACT(WEEK FROM x)` (`ISOWEEK` in a `BIGQUERY` expression) | `.week_of_year()` |
 | `DATE_TRUNC('month', x)` | `.truncate('M')` (year to second) |
 | `CAST(x AS BIGINT / DOUBLE / DECIMAL / VARCHAR / BOOLEAN / DATE / TIMESTAMP / TIME)` | `.cast('int64' / 'float64' / ...)` |
-| `COUNT(*)`, `COUNT(x)`, `COUNT(DISTINCT x)` | `_.count()`, `_.x.count()`, `_.x.nunique()` |
+| `COUNT(*)` (and `COUNT(1)`), `COUNT(x)`, `COUNT(DISTINCT x)` | `_.count()`, `_.x.count()`, `_.x.nunique()` |
 | `SUM`, `AVG`, `MIN`, `MAX`, `MEDIAN` | `.sum()`, `.mean()`, `.min()`, `.max()`, `.median()` |
 | `SUM(CAST(c AS INT))`, `AVG(CAST(c AS INT))` for a condition `c` | `c.cast('int64').sum()`; import writes the cast for `c.sum()`, `c.mean()`, `c.std()`, `c.var()` |
 | `APPROX_COUNT_DISTINCT` | `.approx_nunique()` |
@@ -191,8 +191,11 @@ Refused, with the reason in the warning: window functions, `FILTER (WHERE ...)`,
 (always unknown in SQL; Ibis would read it as `IS NULL`), day-of-week (Ibis numbers
 weekdays from Monday = 0, SQL engines disagree), `EXTRACT(WEEK ...)` in a `BIGQUERY`
 expression (BigQuery counts weeks from Sunday; its `ISOWEEK` is what Ibis computes),
-`IN` over columns, method calls on
-constants, expressions that read no column, and on import `_.all(...)`, lambdas,
+`IN` over columns, a `CASE` with several branches or an operand, typed literals
+(`DATE '2024-01-01'`) and `CURRENT_DATE` (a BSL expression cannot call `ibis.date`),
+method calls on constants, `COUNT` or any aggregate with extra arguments, a constant
+`%` or a division by a constant zero (Python would compute it, by its own rules, when
+BSL reads the text), expressions that read no column, and on import `_.all(...)`, lambdas,
 `ibis.*` calls, struct field access, keyword arguments to `.round()`, and `.min()`,
 `.max()` or `.median()` of a condition (Ibis computes a logical AND or OR, which Ossie
 SQL has no aggregate for).
