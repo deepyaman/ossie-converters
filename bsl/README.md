@@ -30,7 +30,10 @@ semantic model and a [Boring Semantic Layer](https://github.com/boringdata/borin
 - **Import** (`ossie-bsl import`): BSL -> Apache Ossie. A model's measures become its
   dataset's own (dataset-scoped) metrics. BSL features with no Ossie field are preserved
   in `nonportable_extensions[BORING_SEMANTIC_LAYER]`, so `BSL -> Apache Ossie -> BSL`
-  reproduces the input file.
+  reproduces the model: every model, dimension, measure and join comes back as it was
+  written. Two things about the file can change: the order of the models (a join target
+  is written before the model that joins it) and an empty section (`joins: {}`), which
+  is not written back.
 
 The converter reads and writes Apache Ossie `0.3.0.dev0`.
 
@@ -61,10 +64,10 @@ ossie-bsl import -i models.yml -o model.yaml [--name my_model]  # BSL -> Apache 
 ```
 
 With no `-o`, output goes to stdout. Each loss is one `Warning: [element] ...` line on
-stderr. `--name` sets the Ossie
-model name; it defaults to the input file name without its extension. Files are read and
-written as UTF-8 whatever the locale. Errors (a missing or unwritable file, input that is
-not UTF-8, a `ConversionError`) print `Error: ...` and exit with status 1.
+stderr. `--name` sets the Ossie model name; it defaults to the input file name without
+its extension. Files are read and written as UTF-8 whatever the locale. Errors (a
+missing or unwritable file, input that is not UTF-8, a `ConversionError`) print
+`Error: ...` and exit with status 1.
 
 ### Python API
 
@@ -396,9 +399,9 @@ outside the table: parked on import, dropped with a warning on export.
   metrics or fields) is dropped with a warning.
 - **A measure named like a dimension is parked.** A dataset's fields and metrics share
   one namespace in Ossie, so import keeps such a measure in the stash with a warning,
-  along with any measure or calculated measure that names it. A model whose dimension is named
-  `source` hides the `source.column` form, so a measure there that reads a column no
-  dimension passes through is parked too.
+  along with any measure or calculated measure that names it. A model whose dimension
+  is named `source` hides the `source.column` form, so a measure there that reads a
+  column no dimension passes through is parked too.
 - **Calculated measures are inlined.** After an import, a calculated measure is an
   ordinary Ossie metric over the dataset's fields and columns. Editing that metric, or
   one of the measures it named, makes export write it as a measure rather than a
@@ -409,10 +412,9 @@ outside the table: parked on import, dropped with a warning on export.
 - **Names and case.** BSL names are exact strings. Ossie compares a regular identifier
   without regard to case and a quoted one exactly, so a metric refers to a field named
   `on`, which has to be quoted in SQL, as `"ON"`; import writes that, and export reads
-  it back. Two dimensions of one model whose names differ
-  only in case (`Amount`, `amount`) are distinct in BSL and one identifier in Ossie:
-  they are imported as two fields, and a metric that names either unquoted is
-  ambiguous to an Ossie consumer.
+  it back. Two dimensions of one model whose names differ only in case (`Amount`,
+  `amount`) are distinct in BSL and one identifier in Ossie: they are imported as two
+  fields, and a metric that names either unquoted is ambiguous to an Ossie consumer.
 - **Source quoting.** A BSL model has no slot for how a name was quoted. Exporting
   `"DB"."Orders"` writes `database: DB`, `table: Orders`, which BSL reads as exactly
   those names; import then writes `DB.Orders`. Export warns whenever the source would
@@ -439,9 +441,18 @@ outside the table: parked on import, dropped with a warning on export.
   with a warning. So is a relationship that closes a cycle (`a` joins `b` and `b` joins
   `a`): BSL builds joins in file order and cannot load models that join each other, so
   the later relationship is dropped and the warning names the cycle. A relationship's
-  `ai_context` is dropped. A relationship whose name is
-  not the one import would give it back (`<from>_to_<to>`, or the join alias) is warned
-  about.
+  `ai_context` is dropped. A relationship whose name is not the one import would give it
+  back (`<from>_to_<to>`, or the join alias) is warned about.
+- **What BSL says when it loads an export.** A dataset's single-field `primary_key`
+  becomes `is_entity` on both sides of a join, and for an ordinary many-to-one join BSL
+  0.3.19 then prints "Grain mismatch detected ... Upgrading join_one to join_many for
+  automatic pre-aggregation". The numbers are right (the gated tests compare them); the
+  message is BSL describing how it will compute them. On a model that has joins, BSL
+  names every measure `model.measure`, and that is the name to query: a bare measure
+  name is computed over the joined rows.
+- **Order.** `Ossie -> BSL -> Ossie` keeps every dataset, field, metric and relationship
+  it can represent, but returns the datasets in BSL file order (join targets first),
+  not in the order the Ossie document listed them.
 - **Window metrics**, such as TPC-DS's `cumulative_sales`, have no BSL measure and are
   dropped with a warning.
 - Exporting the TPC-DS example model emits 25 warnings, every one of them from the
@@ -463,15 +474,17 @@ rather than skipping.
 
 The suite has table-driven tests for both translators and for the field and column
 resolution between them, a seeded check that they agree, golden import and export
-fixtures, round trips from both ends (`BSL -> Ossie ->
-BSL` must reproduce the file), a seeded generator plus Hypothesis properties for both
-directions, and CLI tests.
+fixtures compared both as documents and as text, round trips from both ends
+(`BSL -> Ossie -> BSL` must reproduce the model), a seeded generator plus Hypothesis
+properties for both directions, a sweep that feeds both directions every fixture with
+each value replaced by every other kind of YAML value, a test for each warning and
+each error by its message, and CLI tests, including file I/O under a non-UTF-8 locale.
 
 `tests/test_bsl_loads_output.py` additionally needs BSL and Ibis, which are an optional
 extra rather than test dependencies, so CI skips it:
 
 ```bash
-uv sync --extra bsl
+uv sync --extra bsl --python 3.13     # the Python the extra was last run on
 uv run pytest tests/test_bsl_loads_output.py
 ```
 
